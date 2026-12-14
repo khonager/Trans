@@ -330,6 +330,105 @@ void main() {
       expect(platform, '3b');
     });
 
+    test('uses v6 leg platforms and preserves planned track changes', () {
+      final origin = <String, dynamic>{};
+      final destination = <String, dynamic>{};
+      TransportApi.attachV6Platforms({
+        'legs': [
+          {
+            'origin': origin,
+            'destination': destination,
+            'departurePlatform': '6',
+            'plannedDeparturePlatform': '3',
+            'plannedArrivalPlatform': '2',
+          },
+        ],
+      });
+      expect(origin['platform'], '6');
+      expect(origin['scheduledPlatform'], '3');
+      expect(destination['platform'], '2');
+    });
+
+    for (final source in ['board', 'trip', 'missing']) {
+      test('Madrid boarding track from $source uses only the exact call',
+          () async {
+        TransportApi.clearCache();
+        addTearDown(TransportApi.clearCache);
+        const station = 'es-Cercanías-Renfe_18000';
+        const trip = '20261214_07:14_es-Cercanías-Renfe_1047L20225C4a';
+        const time = '2026-12-14T06:44:00Z';
+        final origin = <String, dynamic>{
+          'id': station,
+          'name': 'Madrid-Atocha'
+        };
+        final call = <String, dynamic>{
+          'stopId': station,
+          'scheduledDeparture': time,
+          'departure': '2026-12-14T07:09:00Z',
+          'track': '4',
+          'scheduledTrack': '3',
+        };
+        final requests = <Uri>[];
+        final client = MockClient((request) async {
+          requests.add(request.url);
+          if (request.url.path.endsWith('/stoptimes')) {
+            return http.Response(
+                jsonEncode({
+                  'stopTimes': [
+                    {
+                      'tripId': 'other',
+                      'place': {...call, 'track': '9'}
+                    },
+                    {
+                      'tripId': trip,
+                      'place': {...call, 'cancelled': true}
+                    },
+                    if (source == 'board') {'tripId': trip, 'place': call},
+                  ],
+                }),
+                200,
+                headers: {'content-type': 'application/json; charset=utf-8'});
+          }
+          return http.Response(
+              jsonEncode({
+                'legs': [
+                  {
+                    'tripId': trip,
+                    'intermediateStops': [
+                      {...call, 'stopId': 'es-Cercanías-Renfe_17000'},
+                      {...call, 'scheduledDeparture': '2026-12-14T08:44:00Z'},
+                      if (source == 'trip') call,
+                    ],
+                  },
+                ],
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'});
+        });
+        await http.runWithClient(
+          () => TransportApi.enrichJourneyWithPlatforms(
+            {
+              'source': 'motis',
+              'legs': [
+                {
+                  'origin': origin,
+                  'mode': 'REGIONAL_RAIL',
+                  'plannedDeparture': time,
+                  'line': {'name': 'C4a', 'tripId': trip},
+                },
+              ],
+            },
+            fastBahnRailOnly: true,
+          ),
+          () => client,
+        );
+        expect(requests.map((r) => r.host), everyElement('api.transitous.org'));
+        expect(requests.length, source == 'board' ? 1 : 2);
+        expect(origin['platform'], source == 'missing' ? null : '4');
+        expect(origin['scheduledPlatform'], source == 'missing' ? null : '3');
+      });
+    }
+
     test('recovers Wiesbaden S8 while the line alias lookup is pending',
         () async {
       TransportApi.clearCache();
@@ -343,49 +442,54 @@ void main() {
       final client = MockClient((request) async {
         if (request.url.host == 'api.transitous.org') return aliases.future;
         if (request.url.path.endsWith('/orte')) {
-          return http.Response('[{"extId":"8000250","name":"Wiesbaden Hbf"}]', 200);
+          return http.Response(
+              '[{"extId":"8000250","name":"Wiesbaden Hbf"}]', 200);
         }
         boards++;
-        return http.Response(jsonEncode({
-          'entries': [
-            {
-              'zeit': '2026-12-14T07:48:00',
-              'gleis': 'D',
-              'verkehrmittel': {'mittelText': 'Bus 8'},
-            },
-            if (boards == 2)
-              {
-                'zeit': '2026-12-14T07:48:00',
-                'gleis': '6',
-                'terminus': 'Hanau Hbf',
-                'verkehrmittel': {'mittelText': 'S8'},
-              },
-          ],
-        }), 200);
+        return http.Response(
+            jsonEncode({
+              'entries': [
+                {
+                  'zeit': '2026-12-14T07:48:00',
+                  'gleis': 'D',
+                  'verkehrmittel': {'mittelText': 'Bus 8'},
+                },
+                if (boards == 2)
+                  {
+                    'zeit': '2026-12-14T07:48:00',
+                    'gleis': '6',
+                    'terminus': 'Hanau Hbf',
+                    'verkehrmittel': {'mittelText': 'S8'},
+                  },
+              ],
+            }),
+            200);
       });
-      await http.runWithClient(
-        () => TransportApi.enrichJourneyWithPlatforms(
-          {
-            'source': 'motis',
-            'legs': [
+      await http
+          .runWithClient(
+            () => TransportApi.enrichJourneyWithPlatforms(
               {
-                'origin': origin,
-                'mode': 'SUBURBAN',
-                'plannedDeparture': '2026-12-14T07:48:00',
-                'line': {'name': 'S8'},
-                'direction': 'Hanau Hauptbahnhof',
+                'source': 'motis',
+                'legs': [
+                  {
+                    'origin': origin,
+                    'mode': 'SUBURBAN',
+                    'plannedDeparture': '2026-12-14T07:48:00',
+                    'line': {'name': 'S8'},
+                    'direction': 'Hanau Hauptbahnhof',
+                  },
+                ],
               },
-            ],
-          },
-          fastBahnRailOnly: true,
-          onProgress: (_) {
-            if (!aliases.isCompleted) {
-              aliases.complete(http.Response('{"stopTimes":[]}', 200));
-            }
-          },
-        ),
-        () => client,
-      ).timeout(const Duration(seconds: 6));
+              fastBahnRailOnly: true,
+              onProgress: (_) {
+                if (!aliases.isCompleted) {
+                  aliases.complete(http.Response('{"stopTimes":[]}', 200));
+                }
+              },
+            ),
+            () => client,
+          )
+          .timeout(const Duration(seconds: 6));
       expect(boards, 2);
       expect(origin['platform'], '6');
     });

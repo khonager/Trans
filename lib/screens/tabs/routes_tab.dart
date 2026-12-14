@@ -16,6 +16,7 @@ import 'package:trans/models/joint_plan_friend.dart';
 import 'package:trans/models/favorite.dart';
 import 'package:trans/services/joint_journey_planner.dart';
 import 'package:trans/services/transport_api.dart';
+import 'package:trans/services/renfe_platforms.dart';
 import 'package:trans/services/community_safety_service.dart';
 import 'package:trans/services/supabase_service.dart';
 import 'package:trans/services/history_manager.dart';
@@ -1533,21 +1534,7 @@ String _journeyRefreshSignature(Iterable<Journey> journeys) {
   }).join("||");
 }
 
-String _journeyListKey(Journey journey) {
-  final departure = journey.plannedDeparture?.millisecondsSinceEpoch ??
-      journey.departure.millisecondsSinceEpoch;
-  final arrival = journey.plannedArrival?.millisecondsSinceEpoch ??
-      journey.arrival.millisecondsSinceEpoch;
-  String firstLine = '';
-  String firstTripId = '';
-  for (final step in journey.steps) {
-    if (step.type != 'ride') continue;
-    firstLine = step.line;
-    firstTripId = step.tripId ?? '';
-    break;
-  }
-  return '$departure|$arrival|$firstLine|$firstTripId';
-}
+String _journeyListKey(Journey journey) => journey.resultKey;
 
 int _journeyPlatformSignal(Journey journey) {
   var score = 0;
@@ -1656,6 +1643,16 @@ bool _journeysLikelySameRoute(Journey a, Journey b) {
         (index) => tripIdsA[index] == tripIdsB[index],
       ).every((matches) => matches)) {
     return true;
+  }
+
+  // Sharing the first vehicle does not imply the same onward connection.
+  final onwardA = a.steps.where((s) => s.type == 'ride').skip(1);
+  final onwardB = b.steps.where((s) => s.type == 'ride').skip(1);
+  if (!listEquals(
+    onwardA.map((s) => normalizeRideLineKey(s.line)).toList(),
+    onwardB.map((s) => normalizeRideLineKey(s.line)).toList(),
+  )) {
+    return false;
   }
 
   final depA = a.plannedDeparture ?? a.departure;
@@ -10925,11 +10922,7 @@ class RoutesTabState extends State<RoutesTab>
     Journey selectedJourney, {
     bool forceBahnRefresh = false,
   }) async {
-    final departure =
-        selectedJourney.plannedDeparture ?? selectedJourney.departure;
-    final arrival = selectedJourney.plannedArrival ?? selectedJourney.arrival;
-    final enrichmentKey = '$tabId|${departure.millisecondsSinceEpoch}|'
-        '${arrival.millisecondsSinceEpoch}|${_firstRideTripId(selectedJourney)}'
+    final enrichmentKey = '$tabId|${_journeyListKey(selectedJourney)}'
         '${forceBahnRefresh ? '|force' : ''}';
     if (_completedActivePlatformEnrichmentKeys.contains(enrichmentKey)) return;
     if (!_activePlatformEnrichmentKeys.add(enrichmentKey)) return;
@@ -11751,10 +11744,30 @@ class _StepCardState extends State<_StepCard> with WidgetsBindingObserver {
   bool _appActive = true;
   final ValueNotifier<RideProgress?> _displayProgress = ValueNotifier(null);
 
+  // Keep the live vehicle label out of saved routes and cached journeys.
+  Timer? _renfeTimer;
+  String? _renfePlatform;
+
+  void _watchRenfe() {
+    _renfeTimer?.cancel();
+    _renfePlatform = null;
+    if (!_appActive || !RenfePlatforms.supports(widget.step)) return;
+    Future<void> refresh(Timer timer) async {
+      final platform = await RenfePlatforms.lookup(widget.step);
+      if (mounted && timer.isActive && platform != _renfePlatform) {
+        setState(() => _renfePlatform = platform);
+      }
+    }
+
+    _renfeTimer = Timer.periodic(const Duration(seconds: 30), refresh);
+    unawaited(refresh(_renfeTimer!));
+  }
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _watchRenfe();
     if (widget.currentPosition != null) {
       _acceptPosition(widget.currentPosition!);
     }
@@ -11764,6 +11777,12 @@ class _StepCardState extends State<_StepCard> with WidgetsBindingObserver {
   @override
   void didUpdateWidget(covariant _StepCard oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.step.tripId != oldWidget.step.tripId ||
+        widget.step.startStationId != oldWidget.step.startStationId ||
+        widget.step.dateTime != oldWidget.step.dateTime ||
+        widget.step.isCancelled != oldWidget.step.isCancelled) {
+      _watchRenfe();
+    }
     if (widget.step.tripId != oldWidget.step.tripId ||
         widget.step.startStationId != oldWidget.step.startStationId ||
         widget.step.destinationStationId !=
@@ -11789,6 +11808,7 @@ class _StepCardState extends State<_StepCard> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _renfeTimer?.cancel();
     _progressTicker?.cancel();
     _displayProgress.dispose();
     super.dispose();
@@ -11797,6 +11817,9 @@ class _StepCardState extends State<_StepCard> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _appActive = state == AppLifecycleState.resumed;
+    if (_renfeTimer != null || RenfePlatforms.supports(widget.step)) {
+      setState(_watchRenfe);
+    }
     if (!_appActive) {
       _progressTicker?.cancel();
       _progressTicker = null;
@@ -12163,7 +12186,12 @@ class _StepCardState extends State<_StepCard> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final colors = TransColors.of(context);
-    final step = widget.step;
+    final step = _renfePlatform == null
+        ? widget.step
+        : widget.step.copyWith(
+            platform: _renfePlatform,
+            scheduledPlatform: widget.step.scheduledPlatform ?? widget.step.platform,
+          );
     final compactStopNames = compactConsecutiveStopNames([
       for (final stop in step.stopovers ?? const [])
         (stop['stop']?['name'] ?? '').toString(),

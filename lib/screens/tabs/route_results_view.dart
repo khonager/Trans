@@ -307,22 +307,7 @@ class _RouteResultsViewState extends State<RouteResultsView> {
     ));
   }
 
-  String _scrollIdentityFor(Journey journey) {
-    final departure = journey.plannedDeparture ?? journey.departure;
-    final arrival = journey.plannedArrival ?? journey.arrival;
-    var firstRideLine = '';
-    var firstRideTripId = '';
-    for (final step in journey.steps) {
-      if (step.type != 'ride') continue;
-      firstRideLine = step.line;
-      firstRideTripId = step.tripId ?? '';
-      break;
-    }
-    return '${departure.millisecondsSinceEpoch}|'
-        '${arrival.millisecondsSinceEpoch}|'
-        '${firstRideLine.trim().toUpperCase()}|'
-        '$firstRideTripId';
-  }
+  String _scrollIdentityFor(Journey journey) => journey.resultKey;
 
   GlobalKey _journeyCardKeyFor(Journey journey) {
     final key = _scrollIdentityFor(journey);

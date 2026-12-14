@@ -625,6 +625,7 @@ class TransportApi {
       var journeys = List<Map<String, dynamic>>.from(data['journeys']);
       for (final journey in journeys) {
         attachV6LegPaths(journey);
+        attachV6Platforms(journey);
       }
       // Post-filter: remove FlixBus/FlixTrain/IC Bus etc. when Deutschlandticket mode
       if (nahverkehrOnly) {
@@ -654,6 +655,25 @@ class TransportApi {
       points.add([lat.toDouble(), lng.toDouble()]);
     }
     return points.length < 2 ? null : points;
+  }
+
+  // v6 provides platforms on the leg, while Trans reads stop details.
+  @visibleForTesting
+  static void attachV6Platforms(Map<String, dynamic> journey) {
+    for (final leg in (journey['legs'] as List? ?? const []).whereType<Map>()) {
+      for (final departure in [true, false]) {
+        final stop = leg[departure ? 'origin' : 'destination'];
+        if (stop is! Map) continue;
+        final planned = _stringOrNull(leg[
+            departure ? 'plannedDeparturePlatform' : 'plannedArrivalPlatform']);
+        final actual = _stringOrNull(
+            leg[departure ? 'departurePlatform' : 'arrivalPlatform']);
+        if (planned != null) stop['scheduledPlatform'] = planned;
+        if (actual != null || planned != null) {
+          stop['platform'] = actual ?? planned;
+        }
+      }
+    }
   }
 
   /// Adds `decodedPath` to every leg of a v6.db journey so the UI can read leg
@@ -3100,7 +3120,57 @@ class TransportApi {
       forceBahnRefresh: forceBahnRefresh,
     );
     await (aliases, platforms).wait;
+    if (fastBahnRailOnly &&
+        (journey['source'] == 'motis' ||
+            journey['source'] == 'motis_synthetic')) {
+      await _fillMissingBoardingTracks(journey, onProgress);
+    }
     return journeys.first;
+  }
+
+  // The trip endpoint can still locate a delayed train that has fallen
+  // outside the station board window. Only use its exact boarding call.
+  static Future<void> _fillMissingBoardingTracks(
+    Map<String, dynamic> journey,
+    void Function(Map<String, dynamic>)? onProgress,
+  ) async {
+    final legs = (journey['legs'] as List? ?? const []).whereType<Map>();
+    await Future.wait(legs.map((raw) async {
+      final leg = raw.cast<String, dynamic>();
+      final origin = (leg['origin'] as Map?)?.cast<String, dynamic>();
+      final tripId = _journeyLegTripId(leg);
+      final time = _journeyLegTimeLocal(leg, 'plannedDeparture', 'departure');
+      if (origin == null ||
+          tripId == null ||
+          time == null ||
+          leg['cancelled'] == true ||
+          !_journeyLegLooksRail(leg) ||
+          _platformFromPlace(origin) != null) {
+        return;
+      }
+      try {
+        final trip = await _fetchTripItineraryCached(tripId);
+        for (final part
+            in (trip?['legs'] as List? ?? const []).whereType<Map>()) {
+          if (part['tripId'] != tripId || part['cancelled'] == true) continue;
+          final events =
+              _tripLegStopSequence(part.cast<String, dynamic>()).map((stop) => {
+                    'place': stop['place'],
+                    'tripId': tripId,
+                    'departure': {
+                      'scheduledTime': stop['scheduledDeparture'],
+                      'time': stop['departure'],
+                    },
+                  });
+          if (_applyExactBoardingTrack(origin, events, tripId, time)) {
+            onProgress?.call(journey);
+            return;
+          }
+        }
+      } catch (error) {
+        _syntheticLog('Trip platform lookup failed for $tripId: $error');
+      }
+    }));
   }
 
   static Future<void> _enrichJourneyWithCoupledLineAliases(
@@ -3128,6 +3198,13 @@ class TransportApi {
           direction: 'LATER',
           maxResults: 40,
         );
+        final tripId = _journeyLegTripId(leg);
+        if (origin != null &&
+            tripId != null &&
+            leg['cancelled'] != true &&
+            _applyExactBoardingTrack(origin, events, tripId, departureTime)) {
+          onProgress?.call(journey);
+        }
         final combinedName = _coupledLineDisplayNameFromStopEvents(
           events,
           leg: leg,
@@ -3191,7 +3268,11 @@ class TransportApi {
     bool strict = false,
     bool forceRefresh = false,
   }) async {
-    if (expectedTime == null || !_journeyLegLooksRail(leg)) return null;
+    if (expectedTime == null ||
+        !_journeyLegLooksRail(leg) ||
+        _foreignFeed(place)) {
+      return null;
+    }
 
     final evaNumber = await _resolveBahnEvaForPlace(place);
     final placeName = _stringOrNull(place['name']) ?? 'unknown stop';
@@ -3299,7 +3380,50 @@ class TransportApi {
         overwritePlatform: overwritePlatform,
       );
 
-  static Future<void> _enrichJourneyRailPlatformsFromBahnBoardFast(
+  // Transitous feed names start with a country code (e.g. es-Cercanías).
+  // Never send a known foreign stop to DB's fuzzy German station lookup.
+  static bool _foreignFeed(Map<String, dynamic> place) {
+    final id = (place['id'] ?? place['stopId'])?.toString() ?? '';
+    return RegExp(r'^[a-z]{2}-').hasMatch(id) && !id.startsWith('de-');
+  }
+
+  static bool _applyExactBoardingTrack(
+    Map<String, dynamic> origin,
+    Iterable<Map<String, dynamic>> events,
+    String tripId,
+    DateTime expectedTime,
+  ) {
+    if (_platformFromPlace(origin) != null) return false;
+    final id = _stringOrNull(origin['id'] ?? origin['stopId']);
+    if (id == null) return false;
+    for (final event in events) {
+      if (_stopDepartureTripId(event) != tripId ||
+          event['cancelled'] == true ||
+          event['tripCancelled'] == true) {
+        continue;
+      }
+      final stop = event['place'];
+      if (stop is! Map ||
+          stop['cancelled'] == true ||
+          (stop['stopId'] != id && stop['parentId'] != id)) {
+        continue;
+      }
+      final time = _stopEventTime(event, arrival: false);
+      if (time == null ||
+          time.difference(expectedTime).abs() > const Duration(minutes: 1)) {
+        continue;
+      }
+      final track = _platformFromStopEvent(event);
+      if (track == null) continue;
+      origin['platform'] = track;
+      final planned = _stringOrNull(stop['scheduledTrack']);
+      if (planned != null) origin['scheduledPlatform'] = planned;
+      return true;
+    }
+    return false;
+  }
+
+  static Future<void> _refreshRailPlatformsFromBahnBoard(
     Map<String, dynamic> journey, {
     void Function()? onProgress,
     bool forceRefresh = false,
@@ -3325,6 +3449,7 @@ class TransportApi {
         final existingPlatform = _platformFromPlace(place);
         final isTrackArea = _platformLooksLikeTrackArea(place);
         tasks.add(() async {
+          if (_foreignFeed(place)) return;
           final strict = existingPlatform != null || isTrackArea;
           lookup({required bool refresh}) => _backfillStopDetailsFromBahnBoard(
                 leg,
@@ -3341,7 +3466,7 @@ class TransportApi {
           // this journey complete. Never retry every time the view rebuilds.
           if (!arrivals &&
               expectedTime != null &&
-              existingPlatform == null &&
+              _platformFromPlace(place) == null &&
               details?.platform == null) {
             await Future<void>.delayed(const Duration(seconds: 2));
             details = await lookup(refresh: true);
@@ -3605,7 +3730,7 @@ class TransportApi {
       if (legs == null || legs.isEmpty) continue;
 
       if (fastBahnRailOnly) {
-        await _enrichJourneyRailPlatformsFromBahnBoardFast(
+        await _refreshRailPlatformsFromBahnBoard(
           journey,
           forceRefresh: forceBahnRefresh,
           onProgress: () =>
@@ -4559,26 +4684,18 @@ class TransportApi {
     return shifted;
   }
 
-  static String _journeyKey(Map<String, dynamic> journey) {
-    final departure = _stringOrNull(
-          journey['plannedDeparture'] ?? journey['departure'],
-        ) ??
-        '';
-    final arrival =
-        _stringOrNull(journey['plannedArrival'] ?? journey['arrival']) ?? '';
-    String firstLine = '';
-    final legs = journey['legs'] as List?;
-    if (legs != null) {
-      for (final leg in legs.whereType<Map>()) {
-        final mapped = leg.cast<String, dynamic>();
-        if (mapped['line'] != null) {
-          firstLine = _journeyLegLineName(mapped);
-          break;
-        }
-      }
-    }
-    return '$departure|$arrival|$firstLine';
-  }
+  // Two journeys can share a feeder bus and still offer different
+  // transfers. Keep each sequence of boarding stops and services.
+  static String _rideSequence(Map<String, dynamic> journey) => jsonEncode([
+        for (final leg
+            in (journey['legs'] as List? ?? const []).whereType<Map>())
+          if (leg['line'] is Map)
+            [
+              leg['line']['name'],
+              leg['origin']?['name'],
+              leg['destination']?['name']
+            ],
+      ]);
 
   static Map<String, dynamic>? _firstRideLegFromJourney(
     Map<String, dynamic> journey,
@@ -4614,7 +4731,7 @@ class TransportApi {
       return null;
     }
 
-    return '$originStopId|$lineKey|$directionKey|$tripId|$departure';
+    return '$originStopId|$lineKey|$directionKey|$tripId|$departure|${_rideSequence(journey)}';
   }
 
   static int _journeySyntheticPreferenceScore(Map<String, dynamic> journey) {
@@ -4725,16 +4842,9 @@ class TransportApi {
   static List<Map<String, dynamic>> _dedupeAndSortJourneys(
     List<Map<String, dynamic>> journeys,
   ) {
-    final deduped = <Map<String, dynamic>>[];
-    final seen = <String>{};
-    for (final journey in journeys) {
-      final key = _journeyKey(journey);
-      if (seen.add(key)) deduped.add(journey);
-    }
-
     final firstRideDeduped = <Map<String, dynamic>>[];
     final firstRideIndex = <String, int>{};
-    for (final journey in deduped) {
+    for (final journey in journeys) {
       final firstRideKey = _journeyFirstRideKey(journey);
       if (firstRideKey == null) {
         firstRideDeduped.add(journey);
@@ -5760,18 +5870,7 @@ class TransportApi {
       final dep = journey['departure'] ?? '';
       final arr = journey['arrival'] ?? '';
 
-      // Extract first line name to distinguish different routes at same time
-      String firstLine = '';
-      final legs = journey['legs'] as List?;
-      if (legs != null && legs.isNotEmpty) {
-        for (var leg in legs) {
-          if (leg['line'] != null) {
-            firstLine = leg['line']['name'] ?? '';
-            break;
-          }
-        }
-      }
-      return '${dep}_${arr}_$firstLine';
+      return '${dep}_${arr}_${_rideSequence(journey)}';
     }
 
     // Index MOTIS results
@@ -5782,7 +5881,7 @@ class TransportApi {
     // Add unique v6 results
     for (var j in v6) {
       final key = generateKey(j);
-      if (!existingKeys.contains(key)) {
+      if (existingKeys.add(key)) {
         merged.add(j);
       }
     }

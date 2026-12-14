@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:trans/models/station.dart';
 
 class JourneyStep {
@@ -251,6 +253,21 @@ class Journey {
     this.parentJourney,
     this.branchStepIndex,
   });
+
+  /// Shared by result cards, selection, and platform lookups. A common
+  /// first bus and arrival time can hide two different onward trains.
+  String get resultKey => jsonEncode([
+        (plannedDeparture ?? departure).millisecondsSinceEpoch,
+        (plannedArrival ?? arrival).millisecondsSinceEpoch,
+        for (final step in steps)
+          if (step.type == 'ride')
+            [
+              step.line.trim().toUpperCase(),
+              step.tripId,
+              step.startStationName,
+              step.destinationName,
+            ],
+      ]);
 
   Journey copyWith({
     List<JourneyStep>? steps,

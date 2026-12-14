@@ -352,3 +352,7 @@ This project is licensed under the **Creative Commons Attribution-NonCommercial-
 - 🔄 **ShareAlike**: If you remix, transform, or build upon the material, you must distribute your contributions under the same license.
 
 See the `LICENSE` file for the full legal text.
+
+## Spanish rail platform data
+
+Trans extracts the reported boarding track from [Renfe Operadora’s Cercanías vehicle positions](https://data.renfe.com/dataset/ubicacion-vehiculos), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The app matches the vehicle label to the selected train and station shortly before departure. Coverage varies by train and station.

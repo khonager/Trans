@@ -56,6 +56,27 @@ void main() {
       expect(result.first['source'], 'motis');
     });
 
+    test('keeps distinct onward connections after the same feeder bus', () {
+      Map<String, dynamic> via(String line) => {
+            'departure': '2026-12-14T06:50:00',
+            'arrival': '2026-12-14T08:16:00',
+            'legs': [
+              {
+                'line': {'name': '274'}
+              },
+              {'walking': true},
+              {
+                'line': {'name': line}
+              },
+            ],
+          };
+      final result = TransportApi.mergeResults(
+        [via('S8')],
+        [via('S9'), via('S8')],
+      );
+      expect(result, hasLength(2));
+    });
+
     test('merges distinct journeys', () {
       final motisJourney = {
         'departure': '2023-01-01T10:00:00Z',

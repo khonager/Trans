@@ -168,6 +168,19 @@ Future<_RouteResultsHarnessState> _pumpHarness(
 }
 
 void main() {
+  testWidgets('same bus and times can have distinct onward trains', (tester) async {
+    final base = _journey(0, rideCount: 2, firstLine: '274');
+    Journey via(String line) => base.copyWith(steps: [
+          base.steps.first,
+          base.steps.last.copyWith(line: line),
+        ]);
+    await _pumpHarness(tester, GlobalKey<_RouteResultsHarnessState>(),
+        candidates: [via('S8'), via('S9')]);
+    expect(find.text('S8'), findsOneWidget);
+    expect(find.text('S9'), findsOneWidget);
+  });
+
+
   testWidgets('result count scrolls away while Back stays accessible',
       (tester) async {
     final key = GlobalKey<_RouteResultsHarnessState>();
