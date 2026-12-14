@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import '../models/station.dart';
 import 'motis_adapters.dart';
+import 'iris_platforms.dart';
 
 /// Simple cache entry with TTL
 class _CacheEntry<T> {
@@ -2684,6 +2685,44 @@ class TransportApi {
     return match?.group(0);
   }
 
+  // Verified station identifiers, never platform numbers. These two DELFI
+  // stops have several similarly named bus and rail results on bahn.de.
+  static const _stationEva = {
+    'de-DELFI_de:06433:4912': '8005220', // Rüsselsheim
+    'de-DELFI_de:06414:6907': '8000250', // Wiesbaden Hbf
+  };
+
+  static Future<String?> suburbanBoardingTrack({
+    required String stopId,
+    required String station,
+    required String line,
+    required String direction,
+    required DateTime departure,
+    double? latitude,
+    double? longitude,
+  }) async {
+    final service = _transitRailServiceKey(_normalizeTransitKey(line));
+    if (service == null ||
+        !service.startsWith('S') ||
+        direction.isEmpty ||
+        !stopId.startsWith('de-') && !RegExp(r'^8\d{6}$').hasMatch(stopId)) {
+      return null;
+    }
+    final eva = await _resolveBahnEvaForPlace({
+      'id': stopId,
+      'name': station,
+      'latitude': latitude,
+      'longitude': longitude,
+    });
+    if (eva == null) return null;
+    return IrisPlatforms.lookup(
+      eva: eva,
+      line: service,
+      headsign: direction,
+      departure: departure,
+    );
+  }
+
   static String? _bahnEvaFromPlace(Map<String, dynamic> place) {
     final candidates = <Object?>[
       place['exactStopId'],
@@ -2692,7 +2731,7 @@ class TransportApi {
       place['parentId'],
     ];
     for (final candidate in candidates) {
-      final eva = _bahnEvaFromText(candidate);
+      final eva = _stationEva[candidate] ?? _bahnEvaFromText(candidate);
       if (eva != null) return eva;
     }
     return null;
@@ -2974,7 +3013,18 @@ class TransportApi {
         continue;
       }
 
-      final distance = _bahnBoardTimeDistance(entry, expectedTime);
+      // Compare scheduled departures for S-Bahn services. A delayed train
+      // can move into another service's slot on the live board.
+      final suburban = _transitRailServiceKey(lineKey)?.startsWith('S') == true;
+      final scheduled = _parseJourneyTimeLocal(entry['zeit']);
+      final distance = suburban && scheduled != null
+          ? scheduled.difference(expectedTime).abs()
+          : _bahnBoardTimeDistance(entry, expectedTime);
+      if (suburban &&
+          distance != null &&
+          distance > const Duration(minutes: 1)) {
+        continue;
+      }
       if (distance == null || distance > maxDistance) continue;
 
       if (best == null || bestDistance == null || distance < bestDistance) {
@@ -3300,7 +3350,11 @@ class TransportApi {
         strict: strict,
         // Arrival boards name the origin, not the direction of travel, so the
         // direction check only applies to departures.
-        matchDirection: strict && !arrivals,
+        matchDirection: !arrivals &&
+            (strict ||
+                _transitRailServiceKey(_normalizeTransitKey(lineName))
+                        ?.startsWith('S') ==
+                    true),
       );
       if (platform == null) {
         _syntheticLog(
@@ -6009,6 +6063,7 @@ class TransportApi {
     _tripItineraryCache.clear();
     _tripItineraryInFlight.clear();
     _stopEventsCache.clear();
+    IrisPlatforms.clearCache();
     _bahnBoardCache.clear();
     _bahnEvaCache.clear();
     debugPrint('TransportApi cache cleared');

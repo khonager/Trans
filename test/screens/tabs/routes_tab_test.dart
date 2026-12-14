@@ -3,6 +3,9 @@ import 'dart:convert';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:trans/services/transport_api.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:trans/config/app_theme.dart';
 import 'package:trans/l10n/app_localizations.dart';
@@ -335,6 +338,58 @@ Future<void> _settleIndicator(WidgetTester tester) async {
 }
 
 void main() {
+  testWidgets('S8 boarding track survives missing route data without a top inset before Opelwerk',
+      (tester) async {
+    TransportApi.clearCache();
+    addTearDown(TransportApi.clearCache);
+    tester.view.padding = FakeViewPadding(top: 72);
+    addTearDown(tester.view.resetPadding);
+    final departure = DateTime(2035, 12, 14, 9, 42);
+    const stopId = 'de-DELFI_de:06433:4912';
+    const name = 'Rüsselsheim Bahnhof';
+    const headsign = 'Wiesbaden Hauptbahnhof';
+    final state = await _pumpRoutesTab(tester);
+    final journey = _pullJourney(steps: 1).copyWith(steps: [
+      JourneyStep(
+        type: 'ride',
+        line: 'S8',
+        instruction: 'S8 → Wiesbaden',
+        duration: '31 min',
+        departureTime: '09:42',
+        arrivalTime: '10:13',
+        plannedDeparture: departure,
+        startStationId: stopId,
+        startStationName: name,
+        headsign: headsign,
+        stopovers: const [
+          {'stop': {'name': 'Rüsselsheim Opelwerk Bahnhof'}},
+        ],
+      ),
+    ]);
+    final client = MockClient((req) async {
+      final plan = req.url.path.contains('/plan/');
+      return http.Response(
+        plan
+            ? '<timetable><s id="s8"><dp pt="3512140942" l="S8" pp="1" ppth="Mainz Hbf|Wiesbaden Hbf"/></s></timetable>'
+            : '<timetable eva="8005220"><s id="s8"><dp ct="3512140944"/></s></timetable>',
+        200,
+      );
+    });
+    await http.runWithClient(() async {
+      state.debugOpenRouteTabs([_routeTab(index: 0, activeJourney: journey)]);
+      await tester.pump();
+      await tester.pump();
+    }, () => client);
+    await tester.tap(find.byIcon(Icons.keyboard_arrow_down).first);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    final board = find.widgetWithText(ListTile, 'Board at $name');
+    final next = find.widgetWithText(ListTile, 'Rüsselsheim Opelwerk Bahnhof');
+    expect(find.descendant(of: board, matching: find.text('Gl. 1')), findsOneWidget);
+    expect(tester.getTopLeft(next).dy - tester.getBottomLeft(board).dy, closeTo(0, 1));
+  });
+
+
   testWidgets('saved stops refresh after account settings arrive',
       (tester) async {
     SharedPreferences.setMockInitialValues({

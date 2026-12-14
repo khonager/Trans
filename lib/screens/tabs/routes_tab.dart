@@ -11744,30 +11744,57 @@ class _StepCardState extends State<_StepCard> with WidgetsBindingObserver {
   bool _appActive = true;
   final ValueNotifier<RideProgress?> _displayProgress = ValueNotifier(null);
 
-  // Keep the live vehicle label out of saved routes and cached journeys.
-  Timer? _renfeTimer;
-  String? _renfePlatform;
+  // A station board can recover a missing track even when the initial
+  // journey lookup finished empty. Never persist these transient values.
+  Timer? _boardingTimer;
+  String? _boardingTrack;
 
-  void _watchRenfe() {
-    _renfeTimer?.cancel();
-    _renfePlatform = null;
-    if (!_appActive || !RenfePlatforms.supports(widget.step)) return;
+  void _watchBoardingTrack() {
+    _boardingTimer?.cancel();
+    _boardingTrack = null;
+    final step = widget.step;
+    if (!_appActive || step.isCancelled || step.type != 'ride') return;
+    final renfe = RenfePlatforms.supports(step);
+    final departure = step.plannedDeparture ?? step.dateTime;
+    final iris = (step.platform ?? '').trim().isEmpty &&
+        departure != null &&
+        step.startStationId != null &&
+        (step.headsign ?? '').isNotEmpty &&
+        RegExp(r'^S\s*\d', caseSensitive: false).hasMatch(step.line.trim());
+    if (!renfe && !iris) return;
+
     Future<void> refresh(Timer timer) async {
-      final platform = await RenfePlatforms.lookup(widget.step);
-      if (mounted && timer.isActive && platform != _renfePlatform) {
-        setState(() => _renfePlatform = platform);
+      if (iris && (step.dateTime ?? departure).isBefore(
+          DateTime.now().subtract(const Duration(minutes: 10)))) {
+        timer.cancel();
+        return;
+      }
+      final platform = renfe
+          ? await RenfePlatforms.lookup(step)
+          : await TransportApi.suburbanBoardingTrack(
+              stopId: step.startStationId!,
+              station: step.startStationName ?? '',
+              latitude: step.startLat,
+              longitude: step.startLng,
+              line: step.line,
+              direction: step.headsign!,
+              departure: departure!,
+            );
+      if (mounted && timer.isActive && platform != _boardingTrack) {
+        setState(() => _boardingTrack = platform);
       }
     }
 
-    _renfeTimer = Timer.periodic(const Duration(seconds: 30), refresh);
-    unawaited(refresh(_renfeTimer!));
+    _boardingTimer =
+        Timer.periodic(Duration(seconds: renfe ? 30 : 60), refresh);
+    unawaited(refresh(_boardingTimer!));
   }
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _watchRenfe();
+    _watchBoardingTrack();
     if (widget.currentPosition != null) {
       _acceptPosition(widget.currentPosition!);
     }
@@ -11780,8 +11807,12 @@ class _StepCardState extends State<_StepCard> with WidgetsBindingObserver {
     if (widget.step.tripId != oldWidget.step.tripId ||
         widget.step.startStationId != oldWidget.step.startStationId ||
         widget.step.dateTime != oldWidget.step.dateTime ||
+        widget.step.plannedDeparture != oldWidget.step.plannedDeparture ||
+        widget.step.platform != oldWidget.step.platform ||
+        widget.step.line != oldWidget.step.line ||
+        widget.step.headsign != oldWidget.step.headsign ||
         widget.step.isCancelled != oldWidget.step.isCancelled) {
-      _watchRenfe();
+      _watchBoardingTrack();
     }
     if (widget.step.tripId != oldWidget.step.tripId ||
         widget.step.startStationId != oldWidget.step.startStationId ||
@@ -11808,7 +11839,7 @@ class _StepCardState extends State<_StepCard> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _renfeTimer?.cancel();
+    _boardingTimer?.cancel();
     _progressTicker?.cancel();
     _displayProgress.dispose();
     super.dispose();
@@ -11817,8 +11848,8 @@ class _StepCardState extends State<_StepCard> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _appActive = state == AppLifecycleState.resumed;
-    if (_renfeTimer != null || RenfePlatforms.supports(widget.step)) {
-      setState(_watchRenfe);
+    if (_boardingTimer != null || RenfePlatforms.supports(widget.step)) {
+      setState(_watchBoardingTrack);
     }
     if (!_appActive) {
       _progressTicker?.cancel();
@@ -12186,10 +12217,10 @@ class _StepCardState extends State<_StepCard> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final colors = TransColors.of(context);
-    final step = _renfePlatform == null
+    final step = _boardingTrack == null
         ? widget.step
         : widget.step.copyWith(
-            platform: _renfePlatform,
+            platform: _boardingTrack,
             scheduledPlatform: widget.step.scheduledPlatform ?? widget.step.platform,
           );
     final compactStopNames = compactConsecutiveStopNames([
@@ -12587,6 +12618,7 @@ class _StepCardState extends State<_StepCard> with WidgetsBindingObserver {
                             shrinkWrap: true,
                             clipBehavior: Clip.none,
                             physics: const NeverScrollableScrollPhysics(),
+                            padding: EdgeInsets.zero,
                             itemCount: step.stopovers!.length,
                             itemBuilder: (ctx, idx) {
                               double? asDouble(dynamic value) {
