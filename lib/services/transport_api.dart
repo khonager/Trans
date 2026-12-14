@@ -2771,7 +2771,9 @@ class TransportApi {
       }
 
       final eva = _stringOrNull(best?['extId']);
-      _bahnEvaCache[cacheKey] = _CacheEntry(eva, _bahnEvaCacheTtl);
+      if (eva != null) {
+        _bahnEvaCache[cacheKey] = _CacheEntry(eva, _bahnEvaCacheTtl);
+      }
       return eva;
     } catch (error) {
       debugPrint('bahn.de station lookup failed for $name: $error');
@@ -2887,8 +2889,10 @@ class TransportApi {
     Map<String, dynamic> entry,
     String headsign,
   ) {
-    final legDirection = _normalizeTransitKey(headsign);
-    final entryDirection = _normalizeTransitKey(
+    String directionKey(Object? value) => _normalizeTransitKey(value)
+        .replaceAll(RegExp(r'\bHAUPTBAHNHOF\b'), 'HBF');
+    final legDirection = directionKey(headsign);
+    final entryDirection = directionKey(
       entry['richtung'] ?? entry['terminus'],
     );
     if (legDirection.isEmpty || entryDirection.isEmpty) return false;
@@ -2914,7 +2918,9 @@ class TransportApi {
       if (platform == null) continue;
 
       final entryLineKey = _bahnBoardLineKey(entry);
-      final lineMatches = strict
+      // DB can include local buses even on a rail-only board. A shared
+      // number (Bus 8 vs S8) does not identify a service.
+      final lineMatches = strict || _transitRailServiceKey(lineKey) != null
           ? _transitLineKeysStrictlyMatch(lineKey, entryLineKey)
           : _transitLineKeysLikelyMatch(lineKey, entryLineKey);
       if (!lineMatches) continue;
@@ -3076,12 +3082,15 @@ class TransportApi {
     bool fastBahnRailOnly = false,
     bool forceBahnRefresh = false,
   }) async {
-    await _enrichJourneyWithCoupledLineAliases(
+    // A slow stop-events request for line aliases must not hold up the
+    // independent DB board lookup on the active route.
+    final aliases = _enrichJourneyWithCoupledLineAliases(
       journey,
       onProgress: onProgress,
     );
+    if (!fastBahnRailOnly) await aliases;
     final journeys = <Map<String, dynamic>>[journey];
-    await _enrichJourneysWithPlatforms(
+    final platforms = _enrichJourneysWithPlatforms(
       journeys,
       onProgress: onProgress == null
           ? null
@@ -3090,6 +3099,7 @@ class TransportApi {
       fastBahnRailOnly: fastBahnRailOnly,
       forceBahnRefresh: forceBahnRefresh,
     );
+    await (aliases, platforms).wait;
     return journeys.first;
   }
 
@@ -3315,18 +3325,27 @@ class TransportApi {
         final existingPlatform = _platformFromPlace(place);
         final isTrackArea = _platformLooksLikeTrackArea(place);
         tasks.add(() async {
-          final details = await _backfillStopDetailsFromBahnBoard(
-            leg,
-            place,
-            expectedTime: expectedTime,
-            arrivals: arrivals,
-            // Replacing a supplied platform needs the same narrow matching
-            // rules as replacing a feed value that only identifies a track
-            // area. This lets a live board correct a stale planned platform
-            // without borrowing a nearby train's track.
-            strict: existingPlatform != null || isTrackArea,
-            forceRefresh: forceRefresh,
-          );
+          final strict = existingPlatform != null || isTrackArea;
+          lookup({required bool refresh}) => _backfillStopDetailsFromBahnBoard(
+                leg,
+                place,
+                expectedTime: expectedTime,
+                arrivals: arrivals,
+                strict: strict,
+                forceRefresh: refresh,
+              );
+
+          var details = await lookup(refresh: forceRefresh);
+          // A successful HTTP response can still lack the departure. Give
+          // missing boarding tracks one uncached retry before the UI marks
+          // this journey complete. Never retry every time the view rebuilds.
+          if (!arrivals &&
+              expectedTime != null &&
+              existingPlatform == null &&
+              details?.platform == null) {
+            await Future<void>.delayed(const Duration(seconds: 2));
+            details = await lookup(refresh: true);
+          }
           if (details == null || details.platform == null) return;
           _applyBackfilledStopDetails(
             place,

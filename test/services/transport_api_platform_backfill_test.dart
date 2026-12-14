@@ -1,3 +1,8 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:trans/services/transport_api.dart';
 
@@ -323,6 +328,89 @@ void main() {
       );
 
       expect(platform, '3b');
+    });
+
+    test('recovers Wiesbaden S8 while the line alias lookup is pending',
+        () async {
+      TransportApi.clearCache();
+      addTearDown(TransportApi.clearCache);
+      final aliases = Completer<http.Response>();
+      final origin = <String, dynamic>{
+        'id': 'de-DELFI_de:06414:6907',
+        'name': 'Wiesbaden Hauptbahnhof',
+      };
+      var boards = 0;
+      final client = MockClient((request) async {
+        if (request.url.host == 'api.transitous.org') return aliases.future;
+        if (request.url.path.endsWith('/orte')) {
+          return http.Response('[{"extId":"8000250","name":"Wiesbaden Hbf"}]', 200);
+        }
+        boards++;
+        return http.Response(jsonEncode({
+          'entries': [
+            {
+              'zeit': '2026-12-14T07:48:00',
+              'gleis': 'D',
+              'verkehrmittel': {'mittelText': 'Bus 8'},
+            },
+            if (boards == 2)
+              {
+                'zeit': '2026-12-14T07:48:00',
+                'gleis': '6',
+                'terminus': 'Hanau Hbf',
+                'verkehrmittel': {'mittelText': 'S8'},
+              },
+          ],
+        }), 200);
+      });
+      await http.runWithClient(
+        () => TransportApi.enrichJourneyWithPlatforms(
+          {
+            'source': 'motis',
+            'legs': [
+              {
+                'origin': origin,
+                'mode': 'SUBURBAN',
+                'plannedDeparture': '2026-12-14T07:48:00',
+                'line': {'name': 'S8'},
+                'direction': 'Hanau Hauptbahnhof',
+              },
+            ],
+          },
+          fastBahnRailOnly: true,
+          onProgress: (_) {
+            if (!aliases.isCompleted) {
+              aliases.complete(http.Response('{"stopTimes":[]}', 200));
+            }
+          },
+        ),
+        () => client,
+      ).timeout(const Duration(seconds: 6));
+      expect(boards, 2);
+      expect(origin['platform'], '6');
+    });
+
+    test('strict S8 matching recognizes Hanau Hbf as Hauptbahnhof', () {
+      expect(
+        TransportApi.matchPlatformFromBahnBoardEventsForTesting(
+          [
+            {
+              'zeit': '2026-12-14T07:48:00',
+              'gleis': '6',
+              'terminus': 'Hanau Hbf',
+              'verkehrmittel': {'mittelText': 'S8'},
+            },
+          ],
+          leg: {
+            'line': {'name': 'S8'},
+            'direction': 'Hanau Hauptbahnhof',
+          },
+          expectedTime: DateTime(2026, 12, 14, 7, 48),
+          strict: true,
+          matchDirection: true,
+        ),
+        '6',
+      );
     });
 
     test('requests and matches underground S-Bahn platforms', () {
