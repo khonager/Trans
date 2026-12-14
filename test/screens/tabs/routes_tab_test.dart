@@ -338,7 +338,7 @@ Future<void> _settleIndicator(WidgetTester tester) async {
 }
 
 void main() {
-  testWidgets('S8 boarding track survives missing route data without a top inset before Opelwerk',
+  testWidgets('S8 walk, collapsed card and boarding row share the last confirmed platform',
       (tester) async {
     TransportApi.clearCache();
     addTearDown(TransportApi.clearCache);
@@ -350,6 +350,14 @@ void main() {
     const headsign = 'Wiesbaden Hauptbahnhof';
     final state = await _pumpRoutesTab(tester);
     final journey = _pullJourney(steps: 1).copyWith(steps: [
+      JourneyStep(
+        type: 'walk',
+        line: 'Transfer',
+        instruction: 'Walk to $name',
+        duration: '13 min',
+        departureTime: '09:29',
+        arrivalTime: '09:42',
+      ),
       JourneyStep(
         type: 'ride',
         line: 'S8',
@@ -366,12 +374,18 @@ void main() {
         ],
       ),
     ]);
+    var observation = 1;
+    var queries = 0;
     final client = MockClient((req) async {
+      if (!req.url.path.contains('/plan/')) {
+        queries++;
+        if (observation == 0) return http.Response('', 503);
+      }
       final plan = req.url.path.contains('/plan/');
       return http.Response(
         plan
             ? '<timetable><s id="s8"><dp pt="3512140942" l="S8" pp="1" ppth="Mainz Hbf|Wiesbaden Hbf"/></s></timetable>'
-            : '<timetable eva="8005220"><s id="s8"><dp ct="3512140944"/></s></timetable>',
+            : '<timetable eva="8005220"><s id="s8"><dp ct="3512140944" cp="$observation"/></s></timetable>',
         200,
       );
     });
@@ -380,12 +394,32 @@ void main() {
       await tester.pump();
       await tester.pump();
     }, () => client);
+    expect(find.text('Board at $name'), findsNothing);
+    expect(find.text('Gl. 1'), findsNWidgets(2));
+    expect(find.text('Gl. 1').hitTestable(), findsNWidgets(2));
+    expect(queries, 1);
+
+    // Empty board responses leave both visible cards untouched.
+    observation = 0;
+    TransportApi.clearCache();
+    await tester.pump(const Duration(minutes: 1));
+    await tester.pump();
+    expect(queries, 2);
+    expect(find.text('Gl. 1'), findsNWidgets(2));
+
+    observation = 3;
+    TransportApi.clearCache();
+    await tester.pump(const Duration(minutes: 1));
+    await tester.pump();
+    expect(queries, 3);
+    expect(find.text('Gl. 1'), findsNothing);
+    expect(find.text('Gl. 3'), findsNWidgets(2));
     await tester.tap(find.byIcon(Icons.keyboard_arrow_down).first);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
     final board = find.widgetWithText(ListTile, 'Board at $name');
     final next = find.widgetWithText(ListTile, 'Rüsselsheim Opelwerk Bahnhof');
-    expect(find.descendant(of: board, matching: find.text('Gl. 1')), findsOneWidget);
+    expect(find.descendant(of: board, matching: find.text('Gl. 3')), findsOneWidget);
     expect(tester.getTopLeft(next).dy - tester.getBottomLeft(board).dy, closeTo(0, 1));
   });
 

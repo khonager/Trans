@@ -16,7 +16,7 @@ import 'package:trans/models/joint_plan_friend.dart';
 import 'package:trans/models/favorite.dart';
 import 'package:trans/services/joint_journey_planner.dart';
 import 'package:trans/services/transport_api.dart';
-import 'package:trans/services/renfe_platforms.dart';
+import 'package:trans/services/boarding_platforms.dart';
 import 'package:trans/services/community_safety_service.dart';
 import 'package:trans/services/supabase_service.dart';
 import 'package:trans/services/history_manager.dart';
@@ -475,7 +475,20 @@ bool sameTransitStationForTesting(
 ) =>
     _sameTransitStation(leftId, leftName, rightId, rightName);
 
-/// Returns the live platform change surrounding a wait step.
+/// A final walk or a new appended route has no onward boarding at this stop.
+JourneyStep? walkingDestinationRide(List<JourneyStep> steps, int index) {
+  if (steps[index].type != 'walk' ||
+      transferPlatformChangeForStep(steps, index) != null) {
+    return null;
+  }
+  for (final next in steps.skip(index + 1)) {
+    if (next.type == 'wait') continue;
+    return next.type == 'ride' && !next.isCancelled ? next : null;
+  }
+  return null;
+}
+
+/// Returns the live platform change surrounding a wait or station walk.
 ///
 /// Transfer instructions are initially built from the journey payload, but a
 /// later realtime refresh can add platforms to the neighbouring ride steps.
@@ -488,7 +501,9 @@ bool sameTransitStationForTesting(
   int stepIndex,
 ) {
   if (stepIndex <= 0 || stepIndex >= steps.length - 1) return null;
-  if (steps[stepIndex].type != 'wait') return null;
+  if (steps[stepIndex].type != 'wait' && steps[stepIndex].type != 'walk') {
+    return null;
+  }
 
   JourneyStep? previousRide;
   for (var index = stepIndex - 1; index >= 0; index--) {
@@ -2052,6 +2067,10 @@ class RoutesTabState extends State<RoutesTab>
   StreamSubscription<Position>? _sharingGpsStream;
   Timer? _journeyDetectionTimer;
   Timer? _activeJourneyRefreshTimer;
+  late final _boardingPlatforms = BoardingPlatforms(() {
+    if (mounted) setState(() {});
+  });
+  bool _watchPlatforms = true;
   DateTime? _lastActiveJourneyRefresh;
   JourneyDetectionMatch? _detectedJourney;
   String? _detectedDestinationName;
@@ -2692,7 +2711,10 @@ class RoutesTabState extends State<RoutesTab>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
+    _watchPlatforms = state == AppLifecycleState.resumed;
+    if (!_watchPlatforms) _boardingPlatforms.pause();
+    if (_watchPlatforms) {
+      setState(() {});
       unawaited(_loadDeviceRoutePreferences());
       _refreshVisibleActiveJourneyIfDue();
     }
@@ -2933,6 +2955,7 @@ class RoutesTabState extends State<RoutesTab>
     _gpsStream?.cancel();
     _sharingGpsStream?.cancel();
     _journeyDetectionTimer?.cancel();
+    _boardingPlatforms.pause();
     _activeJourneyRefreshTimer?.cancel();
     for (final timer in _savedJourneyReminderTimers.values) {
       timer.cancel();
@@ -6568,16 +6591,13 @@ class RoutesTabState extends State<RoutesTab>
 
       if (isAtSameStation) {
         isWaitInstruction = !isSignificantWalk;
-        if (lastPlatform != null &&
+        if (isSignificantWalk) {
+          instruction = AppLocalizations.of(context)!.walkLabel;
+        } else if (lastPlatform != null &&
             nextPlat != null &&
             lastPlatform != nextPlat) {
           instruction = AppLocalizations.of(context)!
               .switchPlatform(fmtPlat(lastPlatform), fmtPlat(nextPlat));
-        } else if (isSignificantWalk && nextPlat != null) {
-          instruction = '${AppLocalizations.of(context)!.walkLabel} '
-              '${AppLocalizations.of(context)!.toPlatform(fmtPlat(nextPlat))}';
-        } else if (isSignificantWalk) {
-          instruction = AppLocalizations.of(context)!.walkLabel;
         } else if (lastPlatform != null &&
             nextPlat != null &&
             lastPlatform == nextPlat) {
@@ -6611,25 +6631,13 @@ class RoutesTabState extends State<RoutesTab>
           if (nextPlat != null) instruction += ", ${fmtPlat(nextPlat)}";
         }
       } else {
-        // It is a walk
-        if (isFirstStep && destName != null) {
-          instruction = AppLocalizations.of(context)!.walkTo(destName);
-          if (nextPlat != null) instruction += ", ${fmtPlat(nextPlat)}";
-        } else if (isFinalWalk && destName != null) {
-          instruction = AppLocalizations.of(context)!.walkToDestination;
-        } else if (destName != null) {
-          instruction = AppLocalizations.of(context)!.walkTo(destName);
-          if (nextPlat != null) instruction += ", ${fmtPlat(nextPlat)}";
-          // If we have arrival platform from previous leg, maybe "Walk from Pl. A to Station..."?
-          // But 'lastPlatform' is usually associated with 'lastStationName'.
-          // If we walked, we likely left the previous station area.
-        } else {
-          instruction = AppLocalizations.of(context)!.walkLabel;
-          if (nextPlat != null) {
-            instruction +=
-                " ${AppLocalizations.of(context)!.toPlatform(fmtPlat(nextPlat))}";
-          }
-        }
+        // The walk card reads its platform directly from the following ride.
+        final l10n = AppLocalizations.of(context)!;
+        instruction = !isFirstStep && isFinalWalk && destName != null
+            ? l10n.walkToDestination
+            : destName != null
+                ? l10n.walkTo(destName)
+                : l10n.walkLabel;
       }
 
       steps.add(JourneyStep(
@@ -8180,6 +8188,9 @@ class RoutesTabState extends State<RoutesTab>
       } catch (e) {/* ignore */}
     }
 
+    if (_watchPlatforms) {
+      _boardingPlatforms.watch(activeTab?.steps ?? const []);
+    }
     return Column(children: [
       SizedBox(height: topPadding),
       if (_isWakeAlarmSet && _gpsAccuracy != null && _gpsAccuracy! > 100)
@@ -11167,6 +11178,7 @@ class RoutesTabState extends State<RoutesTab>
     }
 
     final colors = TransColors.of(context);
+    final displaySteps = route.steps.map(_boardingPlatforms.display).toList();
     final totalWalkingMinutes =
         route.activeJourney?.totalWalkingDuration.inMinutes ?? 0;
     final totalBikingMinutes =
@@ -11345,9 +11357,9 @@ class RoutesTabState extends State<RoutesTab>
                   _buildReturnToParentButton(context, route),
                 _StepCard(
                     step: () {
-                      final step = route.steps[i];
+                      final step = displaySteps[i];
                       final platformChange =
-                          transferPlatformChangeForStep(route.steps, i);
+                          transferPlatformChangeForStep(displaySteps, i);
                       if (platformChange == null) return step;
 
                       final l10n = AppLocalizations.of(context)!;
@@ -11362,6 +11374,7 @@ class RoutesTabState extends State<RoutesTab>
                         ),
                       );
                     }(),
+                    walkToRide: walkingDestinationRide(displaySteps, i),
                     isFirst: i == 0,
                     currentPosition: _effectiveCurrentPosition,
                     hasEarlierAlternative:
@@ -11562,6 +11575,7 @@ class _RideFixSampler {
 
 class _StepCard extends StatefulWidget {
   final JourneyStep step;
+  final JourneyStep? walkToRide;
   final bool isFirst;
   final Position? currentPosition;
 
@@ -11603,6 +11617,7 @@ class _StepCard extends StatefulWidget {
 
   const _StepCard({
     required this.step,
+    this.walkToRide,
     this.isFirst = false,
     this.currentPosition,
     this.hasEarlierAlternative = false,
@@ -11744,57 +11759,10 @@ class _StepCardState extends State<_StepCard> with WidgetsBindingObserver {
   bool _appActive = true;
   final ValueNotifier<RideProgress?> _displayProgress = ValueNotifier(null);
 
-  // A station board can recover a missing track even when the initial
-  // journey lookup finished empty. Never persist these transient values.
-  Timer? _boardingTimer;
-  String? _boardingTrack;
-
-  void _watchBoardingTrack() {
-    _boardingTimer?.cancel();
-    _boardingTrack = null;
-    final step = widget.step;
-    if (!_appActive || step.isCancelled || step.type != 'ride') return;
-    final renfe = RenfePlatforms.supports(step);
-    final departure = step.plannedDeparture ?? step.dateTime;
-    final iris = (step.platform ?? '').trim().isEmpty &&
-        departure != null &&
-        step.startStationId != null &&
-        (step.headsign ?? '').isNotEmpty &&
-        RegExp(r'^S\s*\d', caseSensitive: false).hasMatch(step.line.trim());
-    if (!renfe && !iris) return;
-
-    Future<void> refresh(Timer timer) async {
-      if (iris && (step.dateTime ?? departure).isBefore(
-          DateTime.now().subtract(const Duration(minutes: 10)))) {
-        timer.cancel();
-        return;
-      }
-      final platform = renfe
-          ? await RenfePlatforms.lookup(step)
-          : await TransportApi.suburbanBoardingTrack(
-              stopId: step.startStationId!,
-              station: step.startStationName ?? '',
-              latitude: step.startLat,
-              longitude: step.startLng,
-              line: step.line,
-              direction: step.headsign!,
-              departure: departure!,
-            );
-      if (mounted && timer.isActive && platform != _boardingTrack) {
-        setState(() => _boardingTrack = platform);
-      }
-    }
-
-    _boardingTimer =
-        Timer.periodic(Duration(seconds: renfe ? 30 : 60), refresh);
-    unawaited(refresh(_boardingTimer!));
-  }
-
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _watchBoardingTrack();
     if (widget.currentPosition != null) {
       _acceptPosition(widget.currentPosition!);
     }
@@ -11804,16 +11772,6 @@ class _StepCardState extends State<_StepCard> with WidgetsBindingObserver {
   @override
   void didUpdateWidget(covariant _StepCard oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.step.tripId != oldWidget.step.tripId ||
-        widget.step.startStationId != oldWidget.step.startStationId ||
-        widget.step.dateTime != oldWidget.step.dateTime ||
-        widget.step.plannedDeparture != oldWidget.step.plannedDeparture ||
-        widget.step.platform != oldWidget.step.platform ||
-        widget.step.line != oldWidget.step.line ||
-        widget.step.headsign != oldWidget.step.headsign ||
-        widget.step.isCancelled != oldWidget.step.isCancelled) {
-      _watchBoardingTrack();
-    }
     if (widget.step.tripId != oldWidget.step.tripId ||
         widget.step.startStationId != oldWidget.step.startStationId ||
         widget.step.destinationStationId !=
@@ -11839,7 +11797,6 @@ class _StepCardState extends State<_StepCard> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _boardingTimer?.cancel();
     _progressTicker?.cancel();
     _displayProgress.dispose();
     super.dispose();
@@ -11848,9 +11805,6 @@ class _StepCardState extends State<_StepCard> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _appActive = state == AppLifecycleState.resumed;
-    if (_boardingTimer != null || RenfePlatforms.supports(widget.step)) {
-      setState(_watchBoardingTrack);
-    }
     if (!_appActive) {
       _progressTicker?.cancel();
       _progressTicker = null;
@@ -12082,7 +12036,6 @@ class _StepCardState extends State<_StepCard> with WidgetsBindingObserver {
   Widget _buildStopDetailChip(
     BuildContext context, {
     required String detail,
-    bool constrainWidth = true,
   }) {
     final colors = TransColors.of(context);
     const changeSeparator = ' → ';
@@ -12122,25 +12075,13 @@ class _StepCardState extends State<_StepCard> with WidgetsBindingObserver {
           color: Colors.white10,
         ),
       ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (constrainWidth)
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 110),
-              child: DefaultTextStyle.merge(
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                child: detailText,
-              ),
-            )
-          else
-            DefaultTextStyle.merge(
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              child: detailText,
-            ),
-        ],
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 110),
+        child: DefaultTextStyle.merge(
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          child: detailText,
+        ),
       ),
     );
   }
@@ -12217,12 +12158,18 @@ class _StepCardState extends State<_StepCard> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final colors = TransColors.of(context);
-    final step = _boardingTrack == null
-        ? widget.step
-        : widget.step.copyWith(
-            platform: _boardingTrack,
-            scheduledPlatform: widget.step.scheduledPlatform ?? widget.step.platform,
-          );
+    final step = widget.step;
+    final boarding = widget.walkToRide ?? step;
+    final boardingDetail = boarding.type == 'ride' && !boarding.isCancelled
+        ? combinePlatformAndStopLabel(
+            boarding.platform,
+            boarding.departureStopLabel,
+            scheduledPlatform:
+                widget.walkToRide == null ? boarding.scheduledPlatform : null,
+            stationName: boarding.startStationName,
+            isRail: _lineLooksRailForPlatformLabel(boarding.line),
+          )
+        : null;
     final compactStopNames = compactConsecutiveStopNames([
       for (final stop in step.stopovers ?? const [])
         (stop['stop']?['name'] ?? '').toString(),
@@ -12299,7 +12246,11 @@ class _StepCardState extends State<_StepCard> with WidgetsBindingObserver {
                         Text(step.duration,
                             style: TextStyle(
                                 color: colors.stepTransferText, fontSize: 12))
-                    ]))
+                    ])),
+                if (boardingDetail != null) ...[
+                  const SizedBox(width: 8),
+                  _buildStopDetailChip(context, detail: boardingDetail),
+                ],
               ])));
     }
 
@@ -12410,13 +12361,20 @@ class _StepCardState extends State<_StepCard> with WidgetsBindingObserver {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       const SizedBox(height: 4),
-                      // Info Line: Headsign • Duration
-                      Text(
-                          stepHeadsign.isEmpty
-                              ? step.duration
-                              : "$directionPrefix $stepHeadsign  •  ${step.duration}",
-                          style: TextStyle(color: colors.textSecondary)),
-
+                      Row(children: [
+                        if (boardingDetail != null) ...[
+                          _buildStopDetailChip(context, detail: boardingDetail),
+                          const SizedBox(width: 8),
+                        ],
+                        Expanded(
+                          child: Text(
+                            stepHeadsign.isEmpty
+                                ? step.duration
+                                : "$directionPrefix $stepHeadsign  •  ${step.duration}",
+                            style: TextStyle(color: colors.textSecondary),
+                          ),
+                        ),
+                      ]),
                       const SizedBox(height: 12), // Spacer before actions
 
                       Row(
@@ -12475,23 +12433,6 @@ class _StepCardState extends State<_StepCard> with WidgetsBindingObserver {
                                     AppLocalizations.of(context)!.chat,
                                     onTap: () => widget.onChat(step.line),
                                   ),
-                                  if (combinePlatformAndStopLabel(
-                                    step.platform,
-                                    step.departureStopLabel,
-                                    scheduledPlatform: step.scheduledPlatform,
-                                    stationName: step.startStationName,
-                                    isRail: _lineLooksRailForPlatformLabel(
-                                      step.line,
-                                    ),
-                                  )
-                                      case final collapsedStopDetail?) ...[
-                                    const SizedBox(width: 8),
-                                    _buildStopDetailChip(
-                                      context,
-                                      detail: collapsedStopDetail,
-                                      constrainWidth: false,
-                                    ),
-                                  ],
                                 ],
                               ),
                             ),
