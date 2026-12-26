@@ -4,6 +4,8 @@ import 'package:flutter/services.dart';
 import 'package:timezone/data/latest_all.dart' as tz_data;
 import 'package:timezone/timezone.dart' as tz;
 
+import 'stop_cue.dart';
+import 'stop_cue_player.dart';
 import 'wake_alarm_settings.dart';
 import 'wake_alarm_preview_player.dart';
 import 'wake_alarm_sound_storage.dart';
@@ -258,18 +260,73 @@ class NotificationManager {
     ));
   }
 
+  /// Exactly one notification per wake trigger. In the background the OS
+  /// owns the vibration. In the foreground use the motor if available.
+  static Future<void> showStopCue({
+    required StopCue cue,
+    required bool foreground,
+    required bool vibrationEnabled,
+    required int intensity,
+    required String soundId,
+    required bool soundEnabled,
+    required bool german,
+  }) async {
+    final played = vibrationEnabled &&
+        foreground &&
+        await StopCuePlayer.play(cue, intensity) != null;
+    final vibrate = vibrationEnabled && !played;
+    final details = NotificationDetails(
+      android: buildWakeAlarmAndroidDetails(
+        vibrationPattern: cue.timing,
+        vibrationEnabled: vibrate,
+        soundId: soundId,
+        soundEnabled: soundEnabled,
+        fullScreenIntent: true,
+        cue: cue,
+        german: german,
+      ),
+      iOS: buildWakeAlarmIosDetails(
+          soundId: soundId, soundEnabled: soundEnabled),
+    );
+    try {
+      await _notifications.show(
+        id: 0,
+        title: german ? 'Weckalarm' : 'Wake Alarm',
+        body: cue.label(german),
+        notificationDetails: details,
+      );
+    } on PlatformException {
+      // A denied notification must not undo the existing in-app alert.
+      debugPrint('Wake notification unavailable.');
+    } on MissingPluginException {
+      debugPrint('Wake notification host unavailable.');
+    }
+  }
+
   static AndroidNotificationDetails buildWakeAlarmAndroidDetails({
     required List<int> vibrationPattern,
     required String soundId,
     bool fullScreenIntent = false,
     bool soundEnabled = true,
     bool vibrationEnabled = true,
+    StopCue? cue,
+    bool german = false,
   }) {
     final sound = WakeAlarmSettings.soundForId(soundId);
     final playSound = soundEnabled && sound.playSound;
+    // On Android 8+ the OS persists the channel's first sound and timing.
+    // The plugin creates each needed combination lazily on first show.
+    // Never delete a cue channel or put a stop name or file path in its ID.
+    final patternId = vibrationEnabled ? cue?.name : 'off';
+    final soundKey = playSound ? sound.id : 'silent';
+    final channelId =
+        cue == null ? wakeAlarmChannelId : 'wake_cue_v1_${patternId}_$soundKey';
+    final name = german ? 'Weckalarm' : 'Wake Alarm';
+    final channelName =
+        cue != null && vibrationEnabled ? '$name · ${cue.label(german)}' : name;
     return AndroidNotificationDetails(
-      wakeAlarmChannelId,
-      'Wake Alarm',
+      channelId,
+      channelName,
       channelDescription: 'Alarms for arriving at station',
       importance: Importance.max,
       priority: Priority.high,

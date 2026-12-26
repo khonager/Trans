@@ -83,12 +83,27 @@ Search for routes between any two stations or addresses. The app uses your **cur
 - **Address support** – Navigate to/from street addresses, not just stations
 
 ### ⏰ Wake-Up Alarm
-Never miss your stop! Activate a wake-up alarm for any journey to get notified before you arrive.
+Tap **Wake Me** on a ride to get an alert as you approach your chosen stop.
 
 - **Configurable trigger** – Set the alarm to go off 0-3 stops before your destination
 - **Customizable vibration patterns** – Choose from 15 different patterns including movie themes
 - **Adjustable intensity** – Fine-tune vibration strength (1-255)
 - **Visual + haptic alerts** – Combines notifications with vibration
+
+#### Stop cues (optional)
+
+In **Settings → Notifications & Haptics → Wake Alarm**, tap **Practice stop cues** to try each vibration and take a four-choice blind quiz. The score disappears when you close practice. Adjust **Vibration Intensity** on supported Android phones, then turn on **Stop cues** to use them on a ride. Your existing pattern stays saved for leave reminders and for when you switch back.
+
+| Alarm target | What to feel |
+| --- | --- |
+| 2 or 3 stops before the end of a ride | Two spaced taps |
+| 1 stop before | One long buzz |
+| End of the ride | Three strong pulses |
+| A manually selected intermediate stop | Two quick pairs |
+
+Each armed ride still alerts once, at the existing trigger distance. If the requested stop is missing and the alarm falls back to the ride end, it uses the end cue. There is no countdown. No journey is needed to practice.
+
+Android uses shaped pulses where available in the foreground, then falls back to amplitude or timing alone. Background alerts use notification channels with their own system settings. On iOS, system vibrations can differ in length and background notifications cannot carry custom pulse timing. Location accuracy, permissions and device settings affect delivery. Check how the cues feel on your phone before relying on them.
 
 ### ⭐ Favorites
 Save frequently used locations for one-tap route planning.

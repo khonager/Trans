@@ -8,6 +8,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:emoji_picker_flutter/emoji_picker_flutter.dart';
 import '../../services/notification_manager.dart';
 import '../../services/foreground_haptics.dart';
+import '../../services/stop_cue.dart';
+import '../../services/stop_cue_player.dart';
+import '../../widgets/stop_cue_practice.dart';
 import '../../services/color_claim_service.dart';
 import '../../services/supabase_service.dart';
 import '../../services/community_safety_service.dart';
@@ -134,6 +137,7 @@ class _SettingsTabState extends State<SettingsTab> {
 
   String _vibrationPattern = 'standard';
   int _vibrationIntensity = 128;
+  bool _stopCues = false;
   String _wakeAlarmSound = WakeAlarmSettings.defaultSoundId;
   bool _wakeAlarmSoundEnabled = true;
   bool _wakeAlarmVibrationEnabled = true;
@@ -245,6 +249,7 @@ class _SettingsTabState extends State<SettingsTab> {
       setState(() {
         _vibrationPattern = prefs.getString('vibration_pattern') ?? 'standard';
         _vibrationIntensity = prefs.getInt('vibration_intensity') ?? 128;
+        _stopCues = prefs.getBool(StopCue.preferenceKey) ?? false;
         _wakeAlarmSound = WakeAlarmSettings.soundIdForPreference(
           prefs.getString(WakeAlarmSettings.soundPreferenceKey),
         );
@@ -2865,7 +2870,15 @@ class _SettingsTabState extends State<SettingsTab> {
                           },
                           onChangeEnd: (val) {
                             _persistVibrationSettings();
-                            _testVibration();
+                            if (_stopCues && StopCuePlayer.supported) {
+                              if (_wakeAlarmVibrationEnabled) {
+                                unawaited(StopCuePlayer.play(
+                                    StopCue.forOffset(_stopsBeforeAlarm),
+                                    _vibrationIntensity));
+                              }
+                            } else {
+                              _testVibration();
+                            }
                           })),
                 Divider(color: colors.divider),
                 ListTile(
@@ -2905,6 +2918,41 @@ class _SettingsTabState extends State<SettingsTab> {
                     await _persistAlarmDeliverySettings();
                   },
                 ),
+                if (StopCuePlayer.supported) ...[
+                  Divider(color: colors.divider),
+                  SwitchListTile(
+                    title: Text(isGerman ? 'Haltesignale' : 'Stop cues',
+                        style: TextStyle(color: colors.textPrimary)),
+                    subtitle: Text(
+                      isGerman
+                          ? 'Nur für Weckalarme. Das Signal richtet sich nach dem gewählten Halt.'
+                          : 'Use a different vibration for each wake target. Leave reminders keep your usual pattern.',
+                      style: TextStyle(color: colors.textSecondary),
+                    ),
+                    value: _stopCues,
+                    onChanged: (enabled) async {
+                      setState(() => _stopCues = enabled);
+                      final prefs = await SharedPreferences.getInstance();
+                      await prefs.setBool(StopCue.preferenceKey, enabled);
+                    },
+                  ),
+                  ListTile(
+                    title: Text(isGerman ? 'Haltesignale üben' : 'Practice stop cues'),
+                    subtitle: Text(_wakeAlarmVibrationEnabled
+                        ? (isGerman ? 'Vorschau und Blindtest' : 'Preview and blind quiz')
+                        : (isGerman ? 'Aktiviere die Vibration für Weckalarme.'
+                            : 'Enable wake vibration to practice.')),
+                    trailing: const Icon(Icons.chevron_right),
+                    enabled: _wakeAlarmVibrationEnabled,
+                    onTap: () => showModalBottomSheet<void>(
+                      context: context,
+                      isScrollControlled: true,
+                      useSafeArea: true,
+                      showDragHandle: true,
+                      builder: (_) => StopCuePractice(intensity: _vibrationIntensity),
+                    ),
+                  ),
+                ],
                 Divider(color: colors.divider),
                 SwitchListTile(
                   title: Text(AppLocalizations.of(context)!.alwaysWakeMe,
@@ -4518,10 +4566,10 @@ class _SettingsTabState extends State<SettingsTab> {
 
   Widget _buildSection(BuildContext context, List<Widget> children) {
     final colors = TransColors.of(context);
-    return Container(
-        decoration: BoxDecoration(
-            color: colors.settingsSectionBg,
-            borderRadius: BorderRadius.circular(16)),
+    return Material(
+        color: colors.settingsSectionBg,
+        borderRadius: BorderRadius.circular(16),
+        clipBehavior: Clip.antiAlias,
         child: Column(children: children));
   }
 

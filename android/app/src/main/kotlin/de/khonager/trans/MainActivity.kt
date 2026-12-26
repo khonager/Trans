@@ -17,6 +17,11 @@ class MainActivity : FlutterActivity() {
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
+            "de.khonager.trans/stop_cues"
+        ).setMethodCallHandler(StopCueHaptics(this))
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
             wakeAlarmPreviewChannel
         ).setMethodCallHandler { call, result ->
             when (call.method) {

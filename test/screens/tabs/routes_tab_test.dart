@@ -1,8 +1,13 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:trans/services/stop_cue.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:trans/services/transport_api.dart';
@@ -338,6 +343,7 @@ Future<void> _settleIndicator(WidgetTester tester) async {
 }
 
 void main() {
+  _testWakeChip();
   testWidgets('S8 walk, collapsed card and boarding row share the last confirmed platform',
       (tester) async {
     TransportApi.clearCache();
@@ -2276,4 +2282,134 @@ void main() {
         isTrue);
     expect(result.arrival, original.arrival);
   });
+}
+
+class _WakeFixes extends GeolocatorPlatform {
+  final fixes = StreamController<Position>.broadcast();
+  LocationPermission permission = LocationPermission.whileInUse;
+
+  @override
+  Future<LocationPermission> checkPermission() async => permission;
+
+  @override
+  Stream<Position> getPositionStream({LocationSettings? locationSettings}) =>
+      fixes.stream;
+
+  void approach(DateTime time, {double latitude = 1}) => fixes.add(Position(
+        latitude: latitude,
+        longitude: 0,
+        timestamp: time,
+        accuracy: 10,
+        altitude: 0,
+        altitudeAccuracy: 0,
+        heading: 0,
+        headingAccuracy: 0,
+        speed: 0,
+        speedAccuracy: 0,
+      ));
+}
+
+void _testWakeChip() {
+  for (final mode in ['legacy', 'cues', 'background', 'denied', 'cancelled', 'pending']) {
+    testWidgets('Wake Me chip handles $mode without duplicate alerts',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({
+        if (mode != 'legacy') StopCue.preferenceKey: true,
+        'alarm_stops_before': 1,
+        'alarm_trigger_threshold': '500m',
+      });
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      final previous = GeolocatorPlatform.instance;
+      final gps = _WakeFixes();
+      final permission = Completer<bool>();
+      if (mode == 'denied') gps.permission = LocationPermission.deniedForever;
+      GeolocatorPlatform.instance = gps;
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const notices = MethodChannel('dexterous.com/flutter/local_notifications');
+      const cues = MethodChannel('de.khonager.trans/stop_cues');
+      const oldMotor = MethodChannel('vibration');
+      final shown = <MethodCall>[];
+      final motor = <MethodCall>[];
+      AndroidFlutterLocalNotificationsPlugin.registerWith();
+      messenger.setMockMethodCallHandler(notices, (call) async {
+        if (call.method == 'show') shown.add(call);
+        if (mode == 'pending' && call.method == 'requestNotificationsPermission') {
+          return permission.future;
+        }
+        if (call.method == 'initialize' ||
+            call.method == 'requestNotificationsPermission') {
+          return true;
+        }
+        return null;
+      });
+      messenger.setMockMethodCallHandler(cues, (call) async {
+        motor.add(call);
+        return 'timing';
+      });
+      messenger.setMockMethodCallHandler(oldMotor, (call) async => false);
+      addTearDown(() async {
+        GeolocatorPlatform.instance = previous;
+        await gps.fixes.close();
+        for (final channel in [notices, cues, oldMotor]) {
+          messenger.setMockMethodCallHandler(channel, null);
+        }
+      });
+      final state = await _pumpRoutesTab(tester);
+      final journey = _pullJourney(steps: 1).copyWith(steps: [
+        _pullStep(0).copyWith(startLat: 0, startLng: 0, endLat: 2, endLng: 0,
+          stopovers: const [
+            {'stop': {'name': 'Target', 'location': {'latitude': 1.0, 'longitude': 0.0}}},
+          ],
+        ),
+      ]);
+      state.debugOpenRouteTabs([_routeTab(index: 0, activeJourney: journey)]);
+      await tester.pump();
+      await tester.pump();
+      await tester.tap(find.text('Wake Me'));
+      await tester.pump();
+      await tester.pump();
+      if (mode == 'cancelled' || mode == 'pending') {
+        await tester.tap(find.text('Alarm ON'));
+        permission.complete(true);
+        await tester.pump();
+      }
+      final time = DateTime.now();
+      if (mode == 'cancelled' || mode == 'pending' || mode == 'denied') {
+        expect(gps.fixes.hasListener, isFalse);
+        gps.approach(time);
+        await tester.pump();
+        expect(motor, isEmpty);
+        expect(shown, isEmpty);
+        return;
+      }
+      expect(gps.fixes.hasListener, isTrue);
+      if (mode == 'background') {
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      }
+      gps.approach(time, latitude: 0.5);
+      gps.approach(time.subtract(const Duration(seconds: 1)));
+      await tester.pump();
+      expect(shown, isEmpty);
+      gps.approach(time);
+      gps.approach(time);
+      await tester.pump();
+      await tester.pump();
+      expect(gps.fixes.hasListener, isFalse);
+      expect(find.text('Wake Me'), findsOneWidget);
+      expect(shown.single.arguments['id'], 0);
+      if (mode == 'legacy') {
+        expect(motor, isEmpty);
+        expect(shown.single.arguments['platformSpecifics']['channelId'],
+            'wake_alarm_channel');
+      } else if (mode == 'background') {
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        expect(motor, isEmpty);
+        expect(shown.single.arguments['platformSpecifics']['vibrationPattern'],
+            StopCue.oneBefore.timing);
+      } else {
+        expect(motor.single.arguments['pattern'], StopCue.oneBefore.timing);
+        expect(shown.single.arguments['body'], StopCue.oneBefore.label(false));
+      }
+    });
+  }
 }

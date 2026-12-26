@@ -25,6 +25,8 @@ import 'package:trans/services/favorites_policy.dart';
 import 'package:trans/services/journey_detection_service.dart';
 import 'package:trans/services/notification_manager.dart';
 import 'package:trans/services/foreground_haptics.dart';
+import 'package:trans/services/stop_cue.dart';
+import 'package:trans/services/stop_cue_player.dart';
 import 'package:trans/services/wake_alarm_preview_player.dart';
 import 'package:trans/services/wake_alarm_settings.dart';
 import 'package:trans/utils/favorite_icons.dart';
@@ -3834,8 +3836,17 @@ class RoutesTabState extends State<RoutesTab>
     if (route.steps.isEmpty) return;
     final l10n = AppLocalizations.of(context)!;
 
+    // A user can disarm the step while a permission dialog is open.
+    final trackingGeneration = ++_wakeTrackingGeneration;
+    bool stillArmed() => mounted &&
+        trackingGeneration == _wakeTrackingGeneration &&
+        _tabs.any((tab) =>
+            tab.id == route.id &&
+            tab.activeJourney?.steps.any((step) => step.isWakeAlarmOn) == true);
+
     // 1. Request Permissions
     await NotificationManager.requestPermissions();
+    if (!stillArmed()) return;
     LocationPermission permission = await Geolocator.checkPermission();
     if (permission == LocationPermission.denied) {
       permission = await Geolocator.requestPermission();
@@ -3855,6 +3866,7 @@ class RoutesTabState extends State<RoutesTab>
       return;
     }
 
+    if (!stillArmed()) return;
     final firstRide = route.steps
         .firstWhere((s) => s.type == 'ride', orElse: () => route.steps.first);
 
@@ -3877,18 +3889,16 @@ class RoutesTabState extends State<RoutesTab>
     _lastWakeLocationUpload = null;
     _lastWakeDetectionCheck = null;
     await widget.onHighAccuracyTrackingChanged(true);
-    if (!mounted || !_isWakeAlarmSet) return;
+    if (!stillArmed() || !_isWakeAlarmSet) return;
     await _sharingGpsStream?.cancel();
     _sharingGpsStream = null;
 
-    // 2a. Recreate the wake alarm notification channel with the user's
-    //     custom vibration pattern. On Android 8.0+ the vibration pattern
-    //     must be registered on the channel; per-notification overrides are
-    //     ignored. Deleting and recreating the channel is the only reliable
-    //     way to apply the user's choice so background notifications vibrate
-    //     correctly even when the screen is off.
-    {
-      final prefs = await SharedPreferences.getInstance();
+    // Existing custom patterns keep their legacy channel. Cue channels
+    // are chosen only after the actual stop target is known.
+    final alarmPrefs = await SharedPreferences.getInstance();
+    if (!StopCuePlayer.supported ||
+        alarmPrefs.getBool(StopCue.preferenceKey) != true) {
+      final prefs = alarmPrefs;
       final patternName = prefs.getString('vibration_pattern') ?? 'standard';
       final soundId = prefs.getString(WakeAlarmSettings.soundPreferenceKey) ??
           WakeAlarmSettings.defaultSoundId;
@@ -3905,7 +3915,7 @@ class RoutesTabState extends State<RoutesTab>
         vibrationEnabled: wakeVibrationEnabled,
       );
     }
-    if (!mounted || !_isWakeAlarmSet) return;
+    if (!stillArmed() || !_isWakeAlarmSet) return;
 
     // A balanced request keeps the alarm alive in the background. Near the
     // target we make short precise requests only when the shared fix is not
@@ -3942,7 +3952,6 @@ class RoutesTabState extends State<RoutesTab>
       SupabaseService.updateLocation(_effectiveCurrentPosition!);
     }
 
-    final trackingGeneration = ++_wakeTrackingGeneration;
     Future<void> processing = Future.value();
     late void Function(Position) acceptPosition;
     late Future<void> Function() requestPreciseFix;
@@ -4018,6 +4027,12 @@ class RoutesTabState extends State<RoutesTab>
         unawaited(_handleJourneyDetectionPosition(pos));
       }
 
+      final prefs = await SharedPreferences.getInstance();
+      if (!mounted || !_isWakeAlarmSet ||
+          trackingGeneration != _wakeTrackingGeneration) {
+        return;
+      }
+
       // Get the currently active route and its enabled alarm steps
       final idx = _tabs.indexWhere((t) => t.id == route.id);
       if (idx == -1) {
@@ -4038,7 +4053,6 @@ class RoutesTabState extends State<RoutesTab>
         return;
       }
 
-      final prefs = await SharedPreferences.getInstance();
       final int stopsBefore = prefs.getInt('alarm_stops_before') ?? 1;
 
       final String thresholdSetting =
@@ -4053,44 +4067,12 @@ class RoutesTabState extends State<RoutesTab>
           List.from(currentTab.activeJourney!.steps);
 
       for (var step in alarmSteps) {
-        double? targetLat = step.endLat;
-        double? targetLng = step.endLng;
-        double? originLat = step.startLat;
-        double? originLng = step.startLng;
-
-        if (step.alarmTargetLat != null && step.alarmTargetLng != null) {
-          targetLat = step.alarmTargetLat;
-          targetLng = step.alarmTargetLng;
-          originLat = step.alarmTargetOriginLat ?? originLat;
-          originLng = step.alarmTargetOriginLng ?? originLng;
-        } else if (step.stopovers != null && step.stopovers!.isNotEmpty) {
-          final stops = step.stopovers!;
-          if (stopsBefore > 0) {
-            int targetIndex = stops.length - stopsBefore;
-            if (targetIndex >= 0 && targetIndex < stops.length) {
-              final stopData = stops[targetIndex];
-              if (stopData['stop'] != null &&
-                  stopData['stop']['location'] != null) {
-                targetLat = stopData['stop']['location']['latitude'];
-                targetLng = stopData['stop']['location']['longitude'];
-
-                // Origin of this segment
-                if (targetIndex > 0) {
-                  final originData = stops[targetIndex - 1];
-                  originLat = originData['stop']?['location']?['latitude'];
-                  originLng = originData['stop']?['location']?['longitude'];
-                }
-              }
-            }
-          } else {
-            // stopsBefore == 0, target is destination, origin is the last stopover
-            final originData = stops.last;
-            originLat = originData['stop']?['location']?['latitude'];
-            originLng = originData['stop']?['location']?['longitude'];
-          }
-        }
-
-        if (targetLat == null || targetLng == null) continue;
+        final target = wakeTargetFor(step, stopsBefore);
+        if (target == null) continue;
+        final targetLat = target.latitude;
+        final targetLng = target.longitude;
+        final originLat = target.originLat;
+        final originLng = target.originLng;
 
         double dist = Geolocator.distanceBetween(
             pos.latitude, pos.longitude, targetLat, targetLng);
@@ -4138,8 +4120,27 @@ class RoutesTabState extends State<RoutesTab>
               accuracyMeters: pos.accuracy,
               triggerDistanceMeters: triggerDist,
             )) {
-          _triggerVibration();
-          _showNotification();
+          if (StopCuePlayer.supported &&
+              prefs.getBool(StopCue.preferenceKey) == true) {
+            unawaited(NotificationManager.showStopCue(
+              cue: target.cue,
+              foreground: WidgetsBinding.instance.lifecycleState ==
+                  AppLifecycleState.resumed,
+              vibrationEnabled: prefs.getBool(
+                      WakeAlarmSettings.wakeVibrationEnabledPreferenceKey) ??
+                  true,
+              intensity: prefs.getInt('vibration_intensity') ?? 128,
+              soundId: prefs.getString(WakeAlarmSettings.soundPreferenceKey) ??
+                  WakeAlarmSettings.defaultSoundId,
+              soundEnabled: prefs.getBool(
+                      WakeAlarmSettings.wakeSoundEnabledPreferenceKey) ??
+                  true,
+              german: Localizations.localeOf(context).languageCode == 'de',
+            ));
+          } else {
+            _triggerVibration();
+            _showNotification();
+          }
           triggered = true;
           final triggerStopName =
               step.alarmTargetName ?? step.destinationName ?? 'your stop';

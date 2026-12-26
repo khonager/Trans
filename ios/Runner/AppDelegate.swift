@@ -82,6 +82,9 @@ import UIKit
 
     iosHapticsChannel?.setMethodCallHandler { [weak self] call, result in
       switch call.method {
+      case "cancel":
+        self?.cancelPendingHaptics()
+        result(nil)
       case "vibratePattern":
         guard
           let arguments = call.arguments as? [String: Any],
