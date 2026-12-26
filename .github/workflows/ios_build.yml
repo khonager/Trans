@@ -26,10 +26,8 @@ concurrency:
 jobs:
   release:
     if: github.ref == 'refs/heads/stable' || github.ref == 'refs/heads/unstable'
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 90
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.0.1.app/Contents/Developer
 
     steps:
       - uses: actions/checkout@v4
@@ -38,8 +36,16 @@ jobs:
 
       - name: Check Xcode and iPhone SDK
         run: |
+          set -euo pipefail
           xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
+          xcode=$(xcodebuild -version | awk '/^Xcode / {print $2}')
+          sdk=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "Selected Xcode $xcode and iPhoneOS SDK $sdk"
+          [[ "$xcode" =~ ^[0-9]+([.][0-9]+)*$ && "$sdk" =~ ^[0-9]+([.][0-9]+)*$ ]]
+          (( ${xcode%%.*} >= 27 && ${sdk%%.*} >= 27 )) || {
+            echo "::error::TestFlight requires Xcode 27 and the iPhoneOS 27 SDK or newer"
+            exit 1
+          }
 
       - uses: subosito/flutter-action@v2
         with:
@@ -115,6 +121,7 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
         run: |
+          set -euo pipefail
           shopt -s nullglob
           ipas=(build/ios/ipa/*.ipa)
           [[ ${#ipas[@]} == 1 ]] || { echo "::error::Expected one IPA, found ${#ipas[@]}"; exit 1; }
@@ -123,9 +130,16 @@ jobs:
           [[ $(plutil -extract CFBundleIdentifier raw "$plist") == de.khonager.trans.ios ]]
           [[ $(plutil -extract CFBundleShortVersionString raw "$plist") == "$BUILD_NAME" ]]
           [[ $(plutil -extract CFBundleVersion raw "$plist") == "$BUILD_NUMBER" ]]
+          built_sdk=$(plutil -extract DTSDKName raw "$plist")
+          built_xcode=$(plutil -extract DTXcode raw "$plist")
+          echo "Signed Trans $BUILD_NAME ($BUILD_NUMBER) · DTSDKName=$built_sdk · DTXcode=$built_xcode"
+          [[ "$built_sdk" =~ ^iphoneos([0-9]+)([.][0-9]+)*$ ]]
+          (( BASH_REMATCH[1] >= 27 ))
+          [[ "$built_xcode" =~ ^[0-9]{4,}$ ]]
+          (( 10#$built_xcode >= 2700 ))
           umask 077
           keys="$HOME/.appstoreconnect/private_keys"
           mkdir -p "$keys"
           printf '%s\n' "$ASC_PRIVATE_KEY" > "$keys/AuthKey_${ASC_KEY_ID}.p8"
           xcrun altool --upload-app -f "${ipas[0]}" -t ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
-          echo "Uploaded Trans $BUILD_NAME ($BUILD_NUMBER) to TestFlight." >> "$GITHUB_STEP_SUMMARY"
+          echo "Uploaded Trans $BUILD_NAME ($BUILD_NUMBER) to TestFlight using $built_sdk (DTXcode $built_xcode)." >> "$GITHUB_STEP_SUMMARY"
