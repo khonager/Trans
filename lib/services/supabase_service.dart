@@ -103,9 +103,41 @@ class SupabaseService {
 
   // --- INITIALIZATION ---
   static Future<void> init() async {
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows) {
+      await initializeWindowsBackgroundServices(
+        initializeNotifications: NotificationManager.init,
+        startMessages: _startMessageListener,
+        startFriendRequests: _startFriendRequestListener,
+        onNotificationFailure: (error, stack) => AppError.log(
+          error,
+          stackTrace: stack,
+          source: 'Windows notification startup',
+        ),
+      );
+      return;
+    }
+    // Preserve the existing mobile and other platform behavior.
     await NotificationManager.init();
     _startMessageListener();
     _startFriendRequestListener();
+  }
+
+  @visibleForTesting
+  static Future<void> initializeWindowsBackgroundServices({
+    required Future<void> Function() initializeNotifications,
+    required VoidCallback startMessages,
+    required VoidCallback startFriendRequests,
+    required void Function(Object error, StackTrace stack) onNotificationFailure,
+  }) async {
+    try {
+      await initializeNotifications();
+    } catch (error, stack) {
+      // Portable unsigned Windows has platform-specific notification
+      // limitations. A toast failure must not disable live data listeners.
+      onNotificationFailure(error, stack);
+    }
+    startMessages();
+    startFriendRequests();
   }
 
   static void _startMessageListener() {

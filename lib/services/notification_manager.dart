@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:timezone/data/latest_all.dart' as tz_data;
 import 'package:timezone/timezone.dart' as tz;
 
+import '../config/app_config.dart';
 import 'stop_cue.dart';
 import 'stop_cue_player.dart';
 import 'wake_alarm_settings.dart';
@@ -27,9 +28,13 @@ class NotificationManager {
   static bool _requestedNotificationPolicyAccess = false;
   static bool _hasFullScreenIntentPermission = false;
   static bool _hasNotificationPolicyAccess = false;
+  static bool _windowsNotificationsReady = false;
 
-  static Future<void> init() async {
-    await WakeAlarmSettings.loadPersistedCustomSound();
+  @visibleForTesting
+  static bool get windowsNotificationsReady => _windowsNotificationsReady;
+
+  @visibleForTesting
+  static InitializationSettings startupSettings({required bool development}) {
     const androidSettings =
         AndroidInitializationSettings('@mipmap/ic_launcher');
     const iosSettings = DarwinInitializationSettings(
@@ -37,12 +42,42 @@ class NotificationManager {
       requestBadgePermission: false,
       requestSoundPermission: false,
     );
-    final linuxSettings = const LinuxInitializationSettings(
+    const linuxSettings = LinuxInitializationSettings(
         defaultActionName: 'Open notification');
-    final initSettings = InitializationSettings(
-        android: androidSettings, iOS: iosSettings, linux: linuxSettings);
+    // The Windows plugin requires explicit native application identity.
+    // Keep Development and Stable toasts separate and identity stable
+    // across upgrades; these are public application identifiers, not keys.
+    final windowsSettings = WindowsInitializationSettings(
+      appName: development ? 'Trans Development' : 'Trans',
+      appUserModelId: development
+          ? 'de.khonager.trans.development'
+          : 'de.khonager.trans',
+      guid: development
+          ? '47b4cc48-a954-4a14-9ee5-84ac5e2a41f3'
+          : '65bf3cb4-2841-4581-8a8c-1145896ba087',
+    );
+    return InitializationSettings(
+      android: androidSettings,
+      iOS: iosSettings,
+      linux: linuxSettings,
+      windows: windowsSettings,
+    );
+  }
 
-    await _notifications.initialize(settings: initSettings);
+  static Future<void> init() async {
+    final isWindows =
+        !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
+    if (isWindows) _windowsNotificationsReady = false;
+    await WakeAlarmSettings.loadPersistedCustomSound();
+    final initialized = await _notifications.initialize(
+      settings: startupSettings(development: AppConfig.isDevBuild),
+    );
+    if (isWindows) {
+      _windowsNotificationsReady = initialized == true;
+      if (!_windowsNotificationsReady) {
+        throw StateError('Windows notification initialization unavailable');
+      }
+    }
     await _configureLocalTimezone();
     await _ensureDarwinWakeAlarmSounds();
 
@@ -525,6 +560,14 @@ class NotificationManager {
     String channelId = 'private_messages',
     String channelName = 'Private Messages',
   }) async {
+    // When the native Windows notification service is unavailable, the
+    // live message/friend streams still run; never retry the broken toast
+    // plugin for every received event.
+    if (!kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.windows &&
+        !_windowsNotificationsReady) {
+      return;
+    }
     final androidDetails = AndroidNotificationDetails(
       channelId,
       channelName,
