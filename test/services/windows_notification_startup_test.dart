@@ -31,7 +31,7 @@ void main() {
       initializeNotifications: () async => events.add('native'),
       startMessages: () => events.add('messages'),
       startFriendRequests: () => events.add('friends'),
-      onNotificationFailure: (_, _) => events.add('error'),
+      onNotificationFailure: (_error, _stack) => events.add('error'),
     );
     expect(events, ['native', 'messages', 'friends']);
   });
