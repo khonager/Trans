@@ -13,9 +13,9 @@ concurrency:
 
 env:
   BASE_UNSTABLE_SHA: ce40b2a2a0694b2a84a0459a35b893efbc5fdcc1
-  SOURCE_SHA: 813c72e776f49151b792924bf41c2c9e89a4c113
+  SOURCE_SHA: c36569a38d7e8d6c6068370bda60f8e2e1e87b22
   DEV_VERSION: 3.0.4-dev.424.1-windows.1
-  WINDOWS_BUILD: '42401'
+  WINDOWS_BUILD: '42402'
   RELEASE_TAG: dev-windows-424-1-desktop-1
   ZIP_NAME: trans-windows-x64-dev.zip
 
@@ -29,7 +29,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ env.SOURCE_SHA }}
-          fetch-depth: 3
+          fetch-depth: 5
           persist-credentials: false
 
       - name: Assert source and compatible VS 2022 runner
