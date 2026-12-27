@@ -12,10 +12,11 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  SOURCE_SHA: ce40b2a2a0694b2a84a0459a35b893efbc5fdcc1
-  DEV_VERSION: 3.0.4-dev.424.1
+  BASE_UNSTABLE_SHA: ce40b2a2a0694b2a84a0459a35b893efbc5fdcc1
+  SOURCE_SHA: 813c72e776f49151b792924bf41c2c9e89a4c113
+  DEV_VERSION: 3.0.4-dev.424.1-windows.1
   WINDOWS_BUILD: '42401'
-  RELEASE_TAG: dev-windows-424-1
+  RELEASE_TAG: dev-windows-424-1-desktop-1
   ZIP_NAME: trans-windows-x64-dev.zip
 
 jobs:
@@ -24,10 +25,11 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 30
     steps:
-      - name: Checkout exact latest unstable application source
+      - name: Checkout exact Windows-patched latest unstable source
         uses: actions/checkout@v4
         with:
           ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 3
           persist-credentials: false
 
       - name: Assert source and compatible VS 2022 runner
@@ -35,6 +37,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if ((git rev-parse HEAD).Trim() -ne $env:SOURCE_SHA) { throw 'Unexpected source commit' }
+          git merge-base --is-ancestor $env:BASE_UNSTABLE_SHA HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Windows patch is not based on expected unstable commit' }
           if (-not (Select-String -Path pubspec.yaml -Pattern '^version: 3\.0\.4\+' -Quiet)) { throw 'Version/source mismatch' }
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vs = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -100,10 +104,44 @@ jobs:
           [System.IO.File]::WriteAllLines((Join-Path $PWD '.env'), $lines, [System.Text.UTF8Encoding]::new($false))
           Write-Host 'Validated only public client configuration (values omitted).'
 
+      - name: Build and verify native WinRT notification initialization
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          flutter build windows --release --no-pub --target tool/windows_notification_smoke.dart --dart-define=IS_DEV=true --build-name "$env:DEV_VERSION" --build-number "$env:WINDOWS_BUILD"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $candidates = @(Get-ChildItem build/windows/x64 -Recurse -File -Filter trans.exe | Where-Object {
+            (Test-Path (Join-Path $_.DirectoryName 'flutter_windows.dll')) -and
+            (Test-Path (Join-Path $_.DirectoryName 'data/app.so'))
+          })
+          if ($candidates.Count -ne 1) { throw 'Expected exactly one native test harness' }
+          $app = $candidates[0]
+          $aotHash = (Get-FileHash (Join-Path $app.DirectoryName 'data/app.so') -Algorithm SHA256).Hash
+          "SMOKE_AOT_HASH=$aotHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $env:TRANS_NATIVE_SMOKE_RESULT = Join-Path $env:RUNNER_TEMP 'trans-notification-native.txt'
+          if (Test-Path $env:TRANS_NATIVE_SMOKE_RESULT) { throw 'Smoke marker should not exist yet' }
+          $process = Start-Process -FilePath $app.FullName -WorkingDirectory $app.DirectoryName -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(65)
+            do {
+              Start-Sleep -Seconds 1
+              $process.Refresh()
+              if ($process.HasExited -and -not (Test-Path $env:TRANS_NATIVE_SMOKE_RESULT)) {
+                throw "Native notification test exited early: $($process.ExitCode)"
+              }
+            } while (-not (Test-Path $env:TRANS_NATIVE_SMOKE_RESULT) -and (Get-Date) -lt $deadline)
+            if (-not (Test-Path $env:TRANS_NATIVE_SMOKE_RESULT)) { throw 'No native notification initialization result' }
+            $result = Get-Content $env:TRANS_NATIVE_SMOKE_RESULT -Raw
+            if ($result -ne 'PASS: native Windows notification init') { throw $result }
+            Write-Host $result
+          } finally {
+            if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force }
+          }
+
       - name: Build exact development Windows app
         shell: pwsh
         run: |
-          flutter build windows --release --no-pub --dart-define=IS_DEV=true --build-name "$env:DEV_VERSION" --build-number "$env:WINDOWS_BUILD"
+          flutter build windows --release --no-pub --target lib/main.dart --dart-define=IS_DEV=true --build-name "$env:DEV_VERSION" --build-number "$env:WINDOWS_BUILD"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify native bundle, version and package
@@ -117,6 +155,7 @@ jobs:
           })
           if ($candidates.Count -ne 1) { throw "Expected one complete x64 Windows bundle; found $($candidates.Count)" }
           $app = $candidates[0]
+          if ((Get-FileHash (Join-Path $app.DirectoryName 'data/app.so') -Algorithm SHA256).Hash -eq $env:SMOKE_AOT_HASH) { throw 'Refusing to package native test harness instead of Trans' }
           $version = $app.VersionInfo.ProductVersion
           if (-not $version.StartsWith($env:DEV_VERSION, [StringComparison]::Ordinal)) { throw "Wrong native ProductVersion: $version" }
           Write-Host "Verified Windows ProductVersion: $version"
@@ -173,6 +212,7 @@ jobs:
           [System.IO.File]::WriteAllText((Join-Path $PWD "dist/$env:ZIP_NAME.sha256"), "$hash  $env:ZIP_NAME`n", $utf8)
           $manifest = [ordered]@{
             source_commit = $env:SOURCE_SHA
+            base_unstable_commit = $env:BASE_UNSTABLE_SHA
             workflow_commit = $env:GITHUB_SHA
             version = $env:DEV_VERSION
             build_number = $env:WINDOWS_BUILD
@@ -186,6 +226,7 @@ jobs:
             bytes = (Get-Item $zip).Length
             sha256 = $hash
             flutter_tests = 'passed'
+            native_windows_notification_init = 'passed'
             extracted_native_window_smoke = 'passed'
             workflow_run = "https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
           }
@@ -223,19 +264,23 @@ jobs:
           m=json.loads(pathlib.Path("trans-windows-dev-build.json").read_text())
           p=pathlib.Path(os.environ["ZIP_NAME"])
           assert m["source_commit"] == os.environ["SOURCE_SHA"]
+          assert m["base_unstable_commit"] == os.environ["BASE_UNSTABLE_SHA"]
           assert m["version"] == os.environ["DEV_VERSION"]
           assert m["sha256"] == hashlib.file_digest(p.open("rb"), "sha256").hexdigest()
           assert m["bytes"] == p.stat().st_size
           assert m["flutter_tests"] == "passed" and m["extracted_native_window_smoke"] == "passed"
+          assert m["native_windows_notification_init"] == "passed"
           PY
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Refusing to modify existing release $RELEASE_TAG"; exit 1
           fi
           cat > release-notes.txt <<EOF
           Unsigned Windows x64 DEVELOPMENT preview. Extract the entire ZIP before opening trans.exe.
-          Exact latest unstable source: $SOURCE_SHA
+          Based on exact latest unstable: $BASE_UNSTABLE_SHA
+          Exact Windows-patched source: $SOURCE_SHA (native notifications configured; live listener initialization isolated from notification failures).
           Development version: $DEV_VERSION; native build: $WINDOWS_BUILD; IS_DEV=true.
-          Flutter tests passed. Extracted native application opened and remained responsive on Windows Server 2022 / VS2022.
+          Flutter tests including Windows notification settings and listener fallback passed. A separate native WinRT notification initialization test passed. Extracted native application opened and remained responsive on Windows Server 2022 / VS2022.
+          Portable unsigned Windows has platform limits for notification cancellation and repeating alarms; use the mobile app for dependable wake/departure alarms. No live Supabase account or real transit itinerary tested.
           SHA-256 and exact build provenance are included as separate assets.
           Build: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
           EOF
