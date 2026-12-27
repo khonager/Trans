@@ -1,0 +1,244 @@
+name: Trans Windows Development
+on:
+  push:
+    branches: [windows-dev-ci]
+    paths: ['.github/workflows/windows_dev.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trans-windows-development
+  cancel-in-progress: false
+
+env:
+  SOURCE_SHA: ce40b2a2a0694b2a84a0459a35b893efbc5fdcc1
+  DEV_VERSION: 3.0.4-dev.424.1
+  WINDOWS_BUILD: '42401'
+  RELEASE_TAG: dev-windows-424-1
+  ZIP_NAME: trans-windows-x64-dev.zip
+
+jobs:
+  build:
+    name: Build, test and launch Windows x64
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Checkout exact latest unstable application source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+
+      - name: Assert source and compatible VS 2022 runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD).Trim() -ne $env:SOURCE_SHA) { throw 'Unexpected source commit' }
+          if (-not (Select-String -Path pubspec.yaml -Pattern '^version: 3\.0\.4\+' -Quiet)) { throw 'Version/source mismatch' }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'VS2022 v143 C++ toolchain unavailable' }
+          Write-Host "Verified VS2022/v143: $vs"
+          # flutter_local_notifications_windows 2.0.1 uses /await and experimental/coroutine.
+          # The newer VS18 compiler fails STL1011; pin the supported runner rather than masking the error.
+
+      - name: Setup exact Flutter version used by development Android
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.41.9'
+          channel: stable
+
+      - name: Enable Windows desktop and restore locked dependencies
+        shell: pwsh
+        run: |
+          flutter config --enable-windows-desktop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          flutter --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          flutter pub get --enforce-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code -- pubspec.lock
+          if ($LASTEXITCODE -ne 0) { throw 'Locked dependencies changed' }
+
+      - name: Run existing Flutter tests with isolated public dummy configuration
+        shell: pwsh
+        run: |
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllLines((Join-Path $PWD '.env'), @('SUPABASE_URL=https://example.invalid', 'SUPABASE_ANON_KEY=anonymous-test-key'), $utf8)
+          flutter test --no-pub --reporter expanded
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Write only verified public client configuration
+        shell: pwsh
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          PORTFOLIO_BRIDGE_BASE_URL: ${{ secrets.PORTFOLIO_BRIDGE_BASE_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = $env:SUPABASE_URL
+          $key = $env:SUPABASE_ANON_KEY
+          $bridge = $env:PORTFOLIO_BRIDGE_BASE_URL
+          if (-not $url -or -not $key) { throw 'Missing existing public client configuration' }
+          if ($url -notmatch '^https://[^\s]+$' -or $key -match '[\r\n]' -or $url -match '[\r\n]') { throw 'Invalid client configuration' }
+          if ($key -match '^sb_publishable_[A-Za-z0-9_-]+$') {
+            # Explicitly public Supabase key type.
+          } else {
+            $parts = $key.Split('.')
+            if ($parts.Count -ne 3) { throw 'Refusing to embed non-anon key' }
+            $payload = $parts[1].Replace('-', '+').Replace('_', '/')
+            $payload = $payload.PadRight($payload.Length + ((4 - $payload.Length % 4) % 4), '=')
+            $decoded = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($payload)) | ConvertFrom-Json
+            if ($decoded.role -ne 'anon') { throw 'Refusing to embed non-anon token' }
+          }
+          $lines = @("SUPABASE_URL=$url", "SUPABASE_ANON_KEY=$key")
+          if ($bridge) {
+            if ($bridge -notmatch '^https://[^\s]+$' -or $bridge -match '[\r\n]') { throw 'Invalid public bridge URL' }
+            $lines += "PORTFOLIO_BRIDGE_BASE_URL=$bridge"
+          }
+          [System.IO.File]::WriteAllLines((Join-Path $PWD '.env'), $lines, [System.Text.UTF8Encoding]::new($false))
+          Write-Host 'Validated only public client configuration (values omitted).'
+
+      - name: Build exact development Windows app
+        shell: pwsh
+        run: |
+          flutter build windows --release --no-pub --dart-define=IS_DEV=true --build-name "$env:DEV_VERSION" --build-number "$env:WINDOWS_BUILD"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify native bundle, version and package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @(Get-ChildItem build/windows/x64 -Recurse -File -Filter trans.exe | Where-Object {
+            (Test-Path (Join-Path $_.DirectoryName 'flutter_windows.dll')) -and
+            (Test-Path (Join-Path $_.DirectoryName 'data/app.so')) -and
+            (Test-Path (Join-Path $_.DirectoryName 'data/flutter_assets/AssetManifest.bin'))
+          })
+          if ($candidates.Count -ne 1) { throw "Expected one complete x64 Windows bundle; found $($candidates.Count)" }
+          $app = $candidates[0]
+          $version = $app.VersionInfo.ProductVersion
+          if (-not $version.StartsWith($env:DEV_VERSION, [StringComparison]::Ordinal)) { throw "Wrong native ProductVersion: $version" }
+          Write-Host "Verified Windows ProductVersion: $version"
+          if ((Get-AuthenticodeSignature $app.FullName).Status -ne 'NotSigned') { throw 'Expected an unsigned development preview' }
+          $output = Join-Path $PWD 'dist'
+          New-Item -ItemType Directory -Force $output | Out-Null
+          $zip = Join-Path $output $env:ZIP_NAME
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($app.DirectoryName, $zip)
+          $extract = Join-Path $env:RUNNER_TEMP 'trans-windows-verified'
+          if (Test-Path $extract) { throw 'Expected an unused smoke-test directory' }
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $extract)
+          foreach ($relative in @('trans.exe', 'flutter_windows.dll', 'data/app.so', 'data/flutter_assets/AssetManifest.bin', 'data/flutter_assets/.env')) {
+            $source = Join-Path $app.DirectoryName $relative
+            $dest = Join-Path $extract $relative
+            if (-not (Test-Path $source) -or -not (Test-Path $dest)) { throw "Bundle missing $relative" }
+            if ((Get-FileHash $source -Algorithm SHA256).Hash -ne (Get-FileHash $dest -Algorithm SHA256).Hash) { throw "Extraction mismatch: $relative" }
+          }
+          "VERIFIED_EXTRACT=$extract" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "NATIVE_PRODUCT_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Launch the extracted native app and verify a responsive window
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $app = Join-Path $env:VERIFIED_EXTRACT 'trans.exe'
+          $process = Start-Process -FilePath $app -WorkingDirectory $env:VERIFIED_EXTRACT -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(75)
+            do {
+              Start-Sleep -Seconds 1
+              $process.Refresh()
+              if ($process.HasExited) { throw "Native app exited early: $($process.ExitCode)" }
+            } while (($process.MainWindowHandle -eq 0 -or -not $process.Responding) -and (Get-Date) -lt $deadline)
+            if ($process.MainWindowHandle -eq 0 -or -not $process.Responding) { throw 'No responsive native application window' }
+            Start-Sleep -Seconds 10
+            $process.Refresh()
+            if ($process.HasExited -or -not $process.Responding -or $process.MainWindowHandle -eq 0) { throw 'App did not remain responsive' }
+            Write-Host 'Extracted Windows app stayed open with a responsive native window.'
+          } finally {
+            if (-not $process.HasExited) {
+              $null = $process.CloseMainWindow()
+              if (-not $process.WaitForExit(5000)) { Stop-Process -Id $process.Id -Force }
+            }
+          }
+
+      - name: Record checksum and source/build manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path 'dist' $env:ZIP_NAME
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText((Join-Path $PWD "dist/$env:ZIP_NAME.sha256"), "$hash  $env:ZIP_NAME`n", $utf8)
+          $manifest = [ordered]@{
+            source_commit = $env:SOURCE_SHA
+            workflow_commit = $env:GITHUB_SHA
+            version = $env:DEV_VERSION
+            build_number = $env:WINDOWS_BUILD
+            native_product_version = $env:NATIVE_PRODUCT_VERSION
+            flutter = '3.41.9'
+            runner = 'windows-2022 / Visual Studio 2022'
+            platform = 'windows-x64'
+            dev_define = 'IS_DEV=true'
+            signed = $false
+            filename = $env:ZIP_NAME
+            bytes = (Get-Item $zip).Length
+            sha256 = $hash
+            flutter_tests = 'passed'
+            extracted_native_window_smoke = 'passed'
+            workflow_run = "https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          }
+          [System.IO.File]::WriteAllText((Join-Path $PWD 'dist/trans-windows-dev-build.json'), ($manifest | ConvertTo-Json), $utf8)
+          Write-Host "Verified ZIP SHA256: $hash"
+
+      - name: Upload verified development artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trans-windows-dev-${{ env.DEV_VERSION }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish new unsigned Windows development prerelease
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: trans-windows-dev-${{ env.DEV_VERSION }}
+          path: dist
+      - name: Verify digest and create distinct immutable-by-convention prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c "$ZIP_NAME.sha256"
+          python - <<'PY'
+          import json, os, hashlib, pathlib
+          m=json.loads(pathlib.Path("trans-windows-dev-build.json").read_text())
+          p=pathlib.Path(os.environ["ZIP_NAME"])
+          assert m["source_commit"] == os.environ["SOURCE_SHA"]
+          assert m["version"] == os.environ["DEV_VERSION"]
+          assert m["sha256"] == hashlib.file_digest(p.open("rb"), "sha256").hexdigest()
+          assert m["bytes"] == p.stat().st_size
+          assert m["flutter_tests"] == "passed" and m["extracted_native_window_smoke"] == "passed"
+          PY
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Refusing to modify existing release $RELEASE_TAG"; exit 1
+          fi
+          cat > release-notes.txt <<EOF
+          Unsigned Windows x64 DEVELOPMENT preview. Extract the entire ZIP before opening trans.exe.
+          Exact latest unstable source: $SOURCE_SHA
+          Development version: $DEV_VERSION; native build: $WINDOWS_BUILD; IS_DEV=true.
+          Flutter tests passed. Extracted native application opened and remained responsive on Windows Server 2022 / VS2022.
+          SHA-256 and exact build provenance are included as separate assets.
+          Build: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          EOF
+          gh release create "$RELEASE_TAG" "$ZIP_NAME" "$ZIP_NAME.sha256" trans-windows-dev-build.json \
+            --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" \
+            --title "Trans $DEV_VERSION · Windows x64" --notes-file release-notes.txt --prerelease --latest=false
