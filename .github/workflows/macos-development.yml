@@ -1,0 +1,152 @@
+name: macOS Development
+
+on:
+  push:
+    branches: [macos-development]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: macos-development
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/macos-development'
+    runs-on: macos-26
+    timeout-minutes: 55
+    outputs:
+      version: ${{ steps.source.outputs.version }}
+      base: ${{ steps.source.outputs.base }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Match the current unstable build (merge unstable before publishing)
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base=$(git rev-parse origin/unstable)
+          git merge-base --is-ancestor "$base" HEAD
+          number=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/dev_android.yml/runs?head_sha=$base&event=push&per_page=20" --jq '[.workflow_runs[] | select(.head_branch=="unstable" and .conclusion=="success")][0].run_number')
+          [[ "$number" =~ ^[1-9][0-9]*$ ]]
+          name=$(sed -nE 's/^version: ([0-9]+\.[0-9]+\.[0-9]+)\+.*/\1/p' pubspec.yaml)
+          test -n "$name"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "version=$name-dev.$number" >> "$GITHUB_OUTPUT"
+          echo "BUILD_NAME=$name" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$number" >> "$GITHUB_ENV"
+          echo "Building Trans $name-dev.$number ($base) on $(uname -m)"
+          xcodebuild -version
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.41.9'
+          channel: stable
+      - name: Resolve macOS plugins and exercise startup
+        run: |
+          set -euo pipefail
+          flutter config --enable-macos-desktop
+          sed -i '' '/^[[:space:]]*default-flavor:/d' pubspec.yaml
+          touch .env
+          flutter pub get
+          flutter test --no-pub test/services/stop_cue_test.dart test/services/notification_manager_test.dart
+      - name: Configure public app client
+        env:
+          URL: ${{ secrets.SUPABASE_URL }}
+          ANON: ${{ secrets.SUPABASE_ANON_KEY }}
+          BRIDGE: ${{ secrets.PORTFOLIO_BRIDGE_BASE_URL }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$URL" == https://* && "$BRIDGE" == https://* ]]
+          python3 - <<'PY'
+          import os, json, base64
+          key = os.environ['ANON']
+          if not key.startswith('sb_publishable_'):
+              payload = key.split('.')[1]
+              assert json.loads(base64.urlsafe_b64decode(payload+'==='))['role'] == 'anon'
+          assert all(not set(os.environ[k]).intersection('\r\n') for k in ['URL','ANON','BRIDGE'])
+          PY
+          printf 'SUPABASE_URL=%s\nSUPABASE_ANON_KEY=%s\nPORTFOLIO_BRIDGE_BASE_URL=%s\n' "$URL" "$ANON" "$BRIDGE" > .env
+      - name: Build native Apple silicon preview
+        run: |
+          set -euo pipefail
+          echo 'ARCHS = arm64' > "$RUNNER_TEMP/arm64.xcconfig"
+          echo 'ONLY_ACTIVE_ARCH = YES' >> "$RUNNER_TEMP/arm64.xcconfig"
+          export XCODE_XCCONFIG_FILE="$RUNNER_TEMP/arm64.xcconfig"
+          flutter build macos --release --no-pub --build-name="$BUILD_NAME" --build-number="$BUILD_NUMBER" --dart-define=IS_DEV=true
+      - name: Verify sandbox, sign locally and launch the unpacked release
+        run: |
+          set -euo pipefail
+          app=build/macos/Build/Products/Release/trans.app
+          plist="$app/Contents/Info.plist"
+          test "$(plutil -extract CFBundleIdentifier raw "$plist")" = de.khonager.trans.macos.dev
+          test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$BUILD_NAME"
+          test "$(plutil -extract CFBundleVersion raw "$plist")" = "$BUILD_NUMBER"
+          exe=$(plutil -extract CFBundleExecutable raw "$plist")
+          codesign --verify --strict --deep "$app"
+          codesign -d --entitlements :- "$app" > "$RUNNER_TEMP/entitlements.plist"
+          for cap in app-sandbox network.client; do
+            test "$(/usr/libexec/PlistBuddy -c "Print :com.apple.security.$cap" "$RUNNER_TEMP/entitlements.plist")" = true
+          done
+          codesign -dv "$app" 2>&1 | grep -F 'Signature=adhoc'
+          arch=$(lipo -archs "$app/Contents/MacOS/$exe")
+          test "$arch" = arm64
+          echo "Architecture $arch"
+          mkdir dist
+          zip="Trans-$BUILD_NAME-dev.$BUILD_NUMBER-macOS-arm64.zip"
+          ditto -c -k --keepParent "$app" "dist/$zip"
+          ditto -x -k "dist/$zip" "$RUNNER_TEMP/smoke"
+          copy="$RUNNER_TEMP/smoke/trans.app"
+          codesign --verify --strict --deep "$copy"
+          log="$RUNNER_TEMP/startup.log"
+          MACOS_CI_FIRST_FRAME=1 "$copy/Contents/MacOS/$exe" > "$log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in {1..60}; do
+            kill -0 "$pid"
+            if grep -q MACOS_FIRST_FRAME_OK "$log"; then break; fi
+            sleep 1
+          done
+          grep -q MACOS_FIRST_FRAME_OK "$log"
+          sleep 8
+          kill -0 "$pid"
+          echo "Packaged app rendered a Flutter frame and remained alive"
+          cd dist
+          shasum -a 256 "$zip" | tee "$zip.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-preview
+          path: dist/
+          if-no-files-found: error
+          retention-days: 5
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-preview
+      - name: Publish verified Mac preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          BASE: ${{ needs.build.outputs.base }}
+        run: |
+          set -euo pipefail
+          zip="Trans-$VERSION-macOS-arm64.zip"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/unstable" --jq .sha)" = "$BASE"
+          sha256sum -c "$zip.sha256"
+          gh release create "v$VERSION-macos.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT" "$zip" "$zip.sha256" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Trans $VERSION · macOS preview (Apple silicon)" \
+            --notes "Development build from $BASE plus Mac compatibility changes at $GITHUB_SHA. Apple silicon, macOS 13+. Ad hoc signed only. No Developer ID signature or Apple notarization. Gatekeeper may block launch. The unpacked package rendered its first Flutter frame in CI. Account sign-in, live location and notification delivery have not been verified on a physical Mac."

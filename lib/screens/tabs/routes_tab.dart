@@ -2921,7 +2921,7 @@ class RoutesTabState extends State<RoutesTab>
     const ios = DarwinInitializationSettings();
     const linux = LinuxInitializationSettings(defaultActionName: 'Open');
     const initSettings =
-        InitializationSettings(android: android, iOS: ios, linux: linux);
+        InitializationSettings(android: android, iOS: ios, macOS: const DarwinInitializationSettings(requestAlertPermission: false, requestBadgePermission: false, requestSoundPermission: false), linux: linux);
     try {
       await _notificationsPlugin.initialize(settings: initSettings);
     } catch (e, st) {

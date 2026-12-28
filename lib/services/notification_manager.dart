@@ -40,7 +40,7 @@ class NotificationManager {
     final linuxSettings = const LinuxInitializationSettings(
         defaultActionName: 'Open notification');
     final initSettings = InitializationSettings(
-        android: androidSettings, iOS: iosSettings, linux: linuxSettings);
+        android: androidSettings, iOS: iosSettings, macOS: iosSettings, linux: linuxSettings);
 
     await _notifications.initialize(settings: initSettings);
     await _configureLocalTimezone();

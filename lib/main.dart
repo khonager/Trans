@@ -104,6 +104,13 @@ Future<void> main() async {
       ),
     );
 
+    if (!initFailed && const bool.fromEnvironment('IS_DEV') && !kIsWeb &&
+        Platform.isMacOS &&
+        Platform.environment['MACOS_CI_FIRST_FRAME'] == '1') {
+      WidgetsBinding.instance.waitUntilFirstFrameRasterized.then((_) {
+        stdout.writeln('MACOS_FIRST_FRAME_OK');
+      });
+    }
     runApp(
       TransApp(
         initFailed: initFailed,

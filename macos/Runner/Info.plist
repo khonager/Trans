@@ -42,5 +42,7 @@
 			</array>
 		</dict>
 	</array>
+	<key>NSLocationUsageDescription</key>
+	<string>Trans uses your location for nearby stops and journey alerts when enabled.</string>
 </dict>
 </plist>
